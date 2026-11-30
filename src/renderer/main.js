@@ -9072,6 +9072,57 @@
   el('badge-tokens').addEventListener('click', () => toggleTokens('badge-tokens'));
   el('badge-overflow')?.addEventListener('click', toggleOverflowMenu);
 
+  async function checkAetherHostUpdateAction() {
+    const api = typeof window !== 'undefined' ? window.contextMeterAPI : null;
+    const setDesc = (msg) => {
+      try {
+        const pageEl = document.getElementById('ag-cm-host-settings-page');
+        const descEl = pageEl?.shadowRoot?.getElementById('ag-ns-host-update-desc');
+        if (descEl) descEl.textContent = msg;
+      } catch { }
+    };
+    setDesc('正在查询 Google 官方发布清单…');
+    if (!api || typeof api.checkHostUpdate !== 'function') {
+      setDesc('请先重启 Antigravity 以启用宿主更新通道');
+      showNativeSettingsToast?.('请先重启 Antigravity 以启用宿主更新通道');
+      return;
+    }
+    try {
+      const r = await api.checkHostUpdate();
+      if (!r || !r.ok) {
+        const errText = '检查失败：' + (r?.error || '未知错误');
+        setDesc(errText);
+        showNativeSettingsToast?.(errText);
+      } else if (r.hasUpdate) {
+        const msg = `发现官方新版本：v${r.localVersion} → v${r.latestVersion}（点击「一键升级并重装」即可自动升级）`;
+        setDesc(msg);
+        showNativeSettingsToast?.(`发现 Antigravity 新版 v${r.latestVersion}`);
+      } else {
+        const msg = `当前已是官方最新版本（v${r.localVersion}）`;
+        setDesc(msg);
+        showNativeSettingsToast?.(msg);
+      }
+    } catch (e) {
+      setDesc('检查失败：' + String(e?.message || e));
+    }
+  }
+
+  async function runAetherHostUpgradeAction() {
+    const api = typeof window !== 'undefined' ? window.contextMeterAPI : null;
+    if (!api || typeof api.runHostUpgrade !== 'function') {
+      showNativeSettingsToast?.('请先重启 Antigravity 以启用一键升级通道');
+      return;
+    }
+    try {
+      const r = await api.runHostUpgrade();
+      if (r && !r.ok && !r.cancelled) {
+        showNativeSettingsToast?.('升级启动失败：' + (r.error || '未知错误'));
+      }
+    } catch (e) {
+      showNativeSettingsToast?.('升级失败：' + String(e?.message || e));
+    }
+  }
+
   // Aether Unified Cockpit Hub Bar: single seamless navigation across Quota / Context / Tokens / Accounts / Settings
   function syncAetherHubActive(activeKey) {
     const bars = shadow.querySelectorAll?.('.aether-hub-bar') || [];
@@ -9100,6 +9151,8 @@
       } else if (target === 'tokens') {
         showPanel('tokens');
         syncAetherHubActive('tokens');
+      } else if (target === 'host-upgrade') {
+        void runAetherHostUpgradeAction(true);
       } else if (target === 'settings') {
         openContextSettings();
       } else if (target === 'refresh-quota') {
@@ -21278,6 +21331,8 @@ speedPkSelection = speedPkSelection.filter(v => v !== id);
       },
       onNativeAction: (actionName, payload) => {
         if (actionName === 'checkUpdate') void checkAppUpdate(true, 'host-settings');
+        else if (actionName === 'checkHostUpdate') void checkAetherHostUpdateAction();
+        else if (actionName === 'runHostUpgrade') void runAetherHostUpgradeAction(false);
         else if (actionName === 'applyUpdate') void applyAppUpdate();
         else if (actionName === 'restartHost') openClientRestartConfirmFlow();
         else if (actionName === 'verifyRuntime') void verifyHotReloadAndRefreshQuota();
@@ -21470,7 +21525,9 @@ speedPkSelection = speedPkSelection.filter(v => v !== id);
       onOpenPluginPanel: (target) => {
         if (target === 'accounts') {
           runAfterClosingHostSettings(() => openPluginAccountsTab({ _afterModalClose: true }));
-        } else if (target === 'settings') {
+        } else if (target === 'host-upgrade') {
+        void runAetherHostUpgradeAction(true);
+      } else if (target === 'settings') {
           openContextSettings();
         } else if (target === 'quota') {
           runAfterClosingHostSettings(() => showPanel('quota', { _afterModalClose: true }));

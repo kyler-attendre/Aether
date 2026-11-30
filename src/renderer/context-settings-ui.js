@@ -1281,7 +1281,7 @@ const {
       <p id="ag-ns-subtitle" class="ag-ns-subtitle" data-i18n="hostSettings.subtitle">Aether 遥测看板、额度监控、账号管理与系统配置</p>
     </div>
     <div class="ag-ns-header-links">
-      <button id="ag-hs-btn-open-accounts" class="ag-ns-btn" type="button" data-ag-ns-action="openAccountsTab" data-i18n="tab.accounts">账号与共享池</button>
+      <button id="ag-hs-btn-host-upgrade-top" class="ag-ns-btn is-primary" type="button" data-ag-ns-action="runHostUpgrade">↑ 更新 Antigravity</button>
       <button id="ag-hs-btn-open-quota" class="ag-ns-btn" type="button" data-ag-ns-action="openQuotaBoard" data-i18n="hostSettings.btn.quota">模型额度</button>
       <button id="ag-hs-btn-open-tokens" class="ag-ns-btn" type="button" data-ag-ns-action="openTokensBoard" data-i18n="hostSettings.btn.tokens">Token 用量</button>
     </div>
@@ -1822,6 +1822,17 @@ const {
   <div id="ag-ns-sec-update" class="ag-ns-group" data-section-id="settings-about-update-card">
     <h2 class="ag-ns-group-title" data-i18n="ns.group.update">版本更新</h2>
     <div class="ag-ns-card">
+      <div class="ag-ns-row" id="ag-ns-row-host-update">
+        <div class="ag-ns-row-text">
+          <div class="ag-ns-row-title">Antigravity 客户端一键更新（官方源 + 自动重装 Aether）</div>
+          <div id="ag-ns-host-update-desc" class="ag-ns-row-desc">直连 Google 官方更新清单，SHA-512 校验后自动升级并重装 Aether</div>
+        </div>
+        <div class="ag-ns-control">
+          <button type="button" id="ag-ns-btn-host-check" class="ag-ns-btn" data-ag-ns-action="checkHostUpdate">检查官方新版</button>
+          <button type="button" id="ag-ns-btn-host-upgrade" class="ag-ns-btn is-primary" data-ag-ns-action="runHostUpgrade">一键升级并重装</button>
+        </div>
+      </div>
+
       <div class="ag-ns-row ag-ns-row-stack">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
           <div class="ag-ns-row-text">

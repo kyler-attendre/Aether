@@ -367,7 +367,7 @@ function buildSettingsAppearanceSource() {
         group.appendChild(upgBtn);
       }
       return sec;
-    }, SPLASH_ROW_ID);
+    }, STYLE_ROW_ID);
   }
 `.trim();
 }

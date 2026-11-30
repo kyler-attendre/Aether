@@ -17770,6 +17770,7 @@
       <button type="button" class="panel-icon-btn" data-aether-hub="dock-right" title="在右侧栏停靠打开">◫</button>
       <button type="button" class="panel-icon-btn" data-aether-hub="toggle-theme" title="切换浅色/深色">🌓</button>
       <button type="button" class="panel-icon-btn" data-aether-hub="toggle-lang" title="切换中/英文" style="font-size:10.5px;width:auto;padding:0 6px;">中/EN</button>
+      <button type="button" class="panel-icon-btn" data-aether-hub="host-upgrade" title="更新 Antigravity 客户端并重装 Aether" style="font-size:12px;font-weight:600;">↑</button>
       <button type="button" class="panel-icon-btn aether-hub-settings-btn" data-aether-hub="settings" title="设置">⚙</button>
       <button type="button" class="panel-icon-btn aether-hub-close-btn" data-aether-hub="close" title="收起">×</button>
     </div>
@@ -20209,6 +20210,7 @@
       <button type="button" class="panel-icon-btn" data-aether-hub="dock-right" title="在右侧栏停靠打开">◫</button>
       <button type="button" class="panel-icon-btn" data-aether-hub="toggle-theme" title="切换浅色/深色">🌓</button>
       <button type="button" class="panel-icon-btn" data-aether-hub="toggle-lang" title="切换中/英文" style="font-size:10.5px;width:auto;padding:0 6px;">中/EN</button>
+      <button type="button" class="panel-icon-btn" data-aether-hub="host-upgrade" title="更新 Antigravity 客户端并重装 Aether" style="font-size:12px;font-weight:600;">↑</button>
       <button type="button" class="panel-icon-btn aether-hub-settings-btn" data-aether-hub="settings" title="设置">⚙</button>
       <button type="button" class="panel-icon-btn aether-hub-close-btn" data-aether-hub="close" title="收起">×</button>
     </div>
@@ -21503,6 +21505,7 @@
       <button type="button" class="panel-icon-btn" data-aether-hub="dock-right" title="在右侧栏停靠打开">◫</button>
       <button type="button" class="panel-icon-btn" data-aether-hub="toggle-theme" title="切换浅色/深色">🌓</button>
       <button type="button" class="panel-icon-btn" data-aether-hub="toggle-lang" title="切换中/英文" style="font-size:10.5px;width:auto;padding:0 6px;">中/EN</button>
+      <button type="button" class="panel-icon-btn" data-aether-hub="host-upgrade" title="更新 Antigravity 客户端并重装 Aether" style="font-size:12px;font-weight:600;">↑</button>
       <button type="button" class="panel-icon-btn aether-hub-settings-btn" data-aether-hub="settings" title="设置">⚙</button>
       <button type="button" class="panel-icon-btn aether-hub-close-btn" data-aether-hub="close" title="收起">×</button>
     </div>
@@ -38964,6 +38967,57 @@ let activeCnyTimerId = null;
   el('badge-tokens').addEventListener('click', () => toggleTokens('badge-tokens'));
   el('badge-overflow')?.addEventListener('click', toggleOverflowMenu);
 
+  async function checkAetherHostUpdateAction() {
+    const api = typeof window !== 'undefined' ? window.contextMeterAPI : null;
+    const setDesc = (msg) => {
+      try {
+        const pageEl = document.getElementById('ag-cm-host-settings-page');
+        const descEl = pageEl?.shadowRoot?.getElementById('ag-ns-host-update-desc');
+        if (descEl) descEl.textContent = msg;
+      } catch { }
+    };
+    setDesc('正在查询 Google 官方发布清单…');
+    if (!api || typeof api.checkHostUpdate !== 'function') {
+      setDesc('请先重启 Antigravity 以启用宿主更新通道');
+      showNativeSettingsToast?.('请先重启 Antigravity 以启用宿主更新通道');
+      return;
+    }
+    try {
+      const r = await api.checkHostUpdate();
+      if (!r || !r.ok) {
+        const errText = '检查失败：' + (r?.error || '未知错误');
+        setDesc(errText);
+        showNativeSettingsToast?.(errText);
+      } else if (r.hasUpdate) {
+        const msg = `发现官方新版本：v${r.localVersion} → v${r.latestVersion}（点击「一键升级并重装」即可自动升级）`;
+        setDesc(msg);
+        showNativeSettingsToast?.(`发现 Antigravity 新版 v${r.latestVersion}`);
+      } else {
+        const msg = `当前已是官方最新版本（v${r.localVersion}）`;
+        setDesc(msg);
+        showNativeSettingsToast?.(msg);
+      }
+    } catch (e) {
+      setDesc('检查失败：' + String(e?.message || e));
+    }
+  }
+
+  async function runAetherHostUpgradeAction() {
+    const api = typeof window !== 'undefined' ? window.contextMeterAPI : null;
+    if (!api || typeof api.runHostUpgrade !== 'function') {
+      showNativeSettingsToast?.('请先重启 Antigravity 以启用一键升级通道');
+      return;
+    }
+    try {
+      const r = await api.runHostUpgrade();
+      if (r && !r.ok && !r.cancelled) {
+        showNativeSettingsToast?.('升级启动失败：' + (r.error || '未知错误'));
+      }
+    } catch (e) {
+      showNativeSettingsToast?.('升级失败：' + String(e?.message || e));
+    }
+  }
+
   // Aether Unified Cockpit Hub Bar: single seamless navigation across Quota / Context / Tokens / Accounts / Settings
   function syncAetherHubActive(activeKey) {
     const bars = shadow.querySelectorAll?.('.aether-hub-bar') || [];
@@ -38992,6 +39046,8 @@ let activeCnyTimerId = null;
       } else if (target === 'tokens') {
         showPanel('tokens');
         syncAetherHubActive('tokens');
+      } else if (target === 'host-upgrade') {
+        void runAetherHostUpgradeAction(true);
       } else if (target === 'settings') {
         openContextSettings();
       } else if (target === 'refresh-quota') {
@@ -56388,7 +56444,7 @@ const {
       <p id="ag-ns-subtitle" class="ag-ns-subtitle" data-i18n="hostSettings.subtitle">Aether 遥测看板、额度监控、账号管理与系统配置</p>
     </div>
     <div class="ag-ns-header-links">
-      <button id="ag-hs-btn-open-accounts" class="ag-ns-btn" type="button" data-ag-ns-action="openAccountsTab" data-i18n="tab.accounts">账号与共享池</button>
+      <button id="ag-hs-btn-host-upgrade-top" class="ag-ns-btn is-primary" type="button" data-ag-ns-action="runHostUpgrade">↑ 更新 Antigravity</button>
       <button id="ag-hs-btn-open-quota" class="ag-ns-btn" type="button" data-ag-ns-action="openQuotaBoard" data-i18n="hostSettings.btn.quota">模型额度</button>
       <button id="ag-hs-btn-open-tokens" class="ag-ns-btn" type="button" data-ag-ns-action="openTokensBoard" data-i18n="hostSettings.btn.tokens">Token 用量</button>
     </div>
@@ -56929,6 +56985,17 @@ const {
   <div id="ag-ns-sec-update" class="ag-ns-group" data-section-id="settings-about-update-card">
     <h2 class="ag-ns-group-title" data-i18n="ns.group.update">版本更新</h2>
     <div class="ag-ns-card">
+      <div class="ag-ns-row" id="ag-ns-row-host-update">
+        <div class="ag-ns-row-text">
+          <div class="ag-ns-row-title">Antigravity 客户端一键更新（官方源 + 自动重装 Aether）</div>
+          <div id="ag-ns-host-update-desc" class="ag-ns-row-desc">直连 Google 官方更新清单，SHA-512 校验后自动升级并重装 Aether</div>
+        </div>
+        <div class="ag-ns-control">
+          <button type="button" id="ag-ns-btn-host-check" class="ag-ns-btn" data-ag-ns-action="checkHostUpdate">检查官方新版</button>
+          <button type="button" id="ag-ns-btn-host-upgrade" class="ag-ns-btn is-primary" data-ag-ns-action="runHostUpgrade">一键升级并重装</button>
+        </div>
+      </div>
+
       <div class="ag-ns-row ag-ns-row-stack">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
           <div class="ag-ns-row-text">
@@ -59590,6 +59657,8 @@ function createHostSettingsController(deps = {}) {
       },
       onNativeAction: (actionName, payload) => {
         if (actionName === 'checkUpdate') void checkAppUpdate(true, 'host-settings');
+        else if (actionName === 'checkHostUpdate') void checkAetherHostUpdateAction();
+        else if (actionName === 'runHostUpgrade') void runAetherHostUpgradeAction(false);
         else if (actionName === 'applyUpdate') void applyAppUpdate();
         else if (actionName === 'restartHost') openClientRestartConfirmFlow();
         else if (actionName === 'verifyRuntime') void verifyHotReloadAndRefreshQuota();
@@ -59782,7 +59851,9 @@ function createHostSettingsController(deps = {}) {
       onOpenPluginPanel: (target) => {
         if (target === 'accounts') {
           runAfterClosingHostSettings(() => openPluginAccountsTab({ _afterModalClose: true }));
-        } else if (target === 'settings') {
+        } else if (target === 'host-upgrade') {
+        void runAetherHostUpgradeAction(true);
+      } else if (target === 'settings') {
           openContextSettings();
         } else if (target === 'quota') {
           runAfterClosingHostSettings(() => showPanel('quota', { _afterModalClose: true }));
@@ -72357,7 +72428,7 @@ if (typeof dismissNextPromptSuggestion === 'function') dismissNextPromptSuggesti
   }
 
   globalThis.__AGContextMeter = {
-    buildId: 'f7521824b32837ae',
+    buildId: '7e42aee990d297bb',
     version: METER_RENDERER_VERSION,
     ensureAlive: () => {
       if (state.disposed) return false;
