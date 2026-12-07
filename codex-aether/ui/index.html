@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Codex Aether</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <main id="app" class="shell">
+
+    <!-- 顶栏：品牌 · 当前账号 · 同步时间 · 刷新 / 收起 -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">Codex</span>
+        <span class="brand-sep">/</span>
+        <span id="active-account" class="brand-account">加载中…</span>
+        <span id="active-plan" class="plan-tag hidden"></span>
+      </div>
+      <div class="topbar-actions">
+        <span id="sync-time" class="sync-time"></span>
+        <button id="btn-refresh-all" class="icon-btn" title="刷新全部账号额度" aria-label="刷新全部账号额度">
+          <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66L20 8.5"/><path d="M20 3.5v5h-5"/></svg>
+        </button>
+        <button id="btn-close-panel" class="icon-btn" title="收起面板 (Esc)" aria-label="收起面板">
+          <svg viewBox="0 0 24 24"><path d="M17 7 7 17M7 7l10 10"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast hidden" role="status"></div>
+
+    <!-- 第一层：当前账号的两个额度窗口 -->
+    <section class="card windows" aria-label="当前账号额度">
+      <article class="window" id="win-primary">
+        <div class="window-ring" data-ring></div>
+        <div class="window-body">
+          <div class="window-head">
+            <span class="window-name">5 小时窗口</span>
+            <span class="status" data-status></span>
+          </div>
+          <div class="window-reset" data-reset>—</div>
+          <div class="window-detail" data-detail>—</div>
+          <div class="window-pace" data-pace></div>
+        </div>
+      </article>
+      <div class="windows-divider" aria-hidden="true"></div>
+      <article class="window" id="win-secondary">
+        <div class="window-ring" data-ring></div>
+        <div class="window-body">
+          <div class="window-head">
+            <span class="window-name">7 天窗口</span>
+            <span class="status" data-status></span>
+          </div>
+          <div class="window-reset" data-reset>—</div>
+          <div class="window-detail" data-detail>—</div>
+          <div class="window-pace" data-pace></div>
+        </div>
+      </article>
+    </section>
+
+    <!-- 第二层：账号列表 -->
+    <section class="card accounts" aria-label="账号">
+      <div class="section-head">
+        <div class="section-title">
+          <h2>账号</h2>
+          <span id="accounts-count" class="count">0</span>
+          <span class="section-hint">切换会写入凭证并重启 Codex</span>
+        </div>
+        <div class="section-actions">
+          <button id="btn-capture" class="btn ghost" title="把 Codex 当前登录的账号同步进列表">同步当前</button>
+          <button id="btn-add-oauth" class="btn primary" title="在隔离环境里用浏览器登录新账号，不影响当前会话">
+            <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+            <span>添加账号</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="oauth-banner" class="banner hidden">
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="oauth-banner-text">等待浏览器完成 OpenAI 登录…</span>
+      </div>
+
+      <div id="accounts-list" class="account-list"></div>
+    </section>
+
+    <!-- 第三层：自动切号规则（一句话写完） -->
+    <section class="card rules" aria-label="自动切号">
+      <div class="section-head">
+        <div class="section-title">
+          <h2>自动切号</h2>
+          <label class="switch" title="开启 / 关闭自动切号">
+            <input type="checkbox" id="rule-enabled" />
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+          </label>
+          <span id="rule-status" class="section-hint">未开启</span>
+        </div>
+        <div class="section-actions">
+          <button id="btn-save-rules" class="btn ghost" disabled>保存</button>
+        </div>
+      </div>
+
+      <p class="rule-sentence" id="rule-sentence">
+        当
+        <span class="select-wrap">
+          <select id="rule-metric">
+            <option value="any">任一窗口</option>
+            <option value="primary">5 小时窗口</option>
+            <option value="secondary">7 天窗口</option>
+          </select>
+        </span>
+        剩余低于
+        <input type="number" id="rule-threshold" class="inline-num" min="0" max="95" step="5" value="10" />%
+        时，切到下一个候选账号；两次切换至少间隔
+        <input type="number" id="rule-cooldown" class="inline-num" min="1" max="1440" step="5" value="15" />
+        分钟。
+      </p>
+
+      <div class="candidates">
+        <span class="candidates-label">候选</span>
+        <div id="candidate-chips" class="chips"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
