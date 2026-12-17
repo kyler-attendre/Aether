@@ -254,14 +254,20 @@ test('当前账号优先走本地额度，单桶或网络失败保留已有完�
   const otherId = state.accounts.find(account => !account.isActive).id;
 
   hostSnapshot = single;
-  for (const id of [state.active.id, otherId, otherId]) {
+  // 非当前账号只拿到单一 quota 桶：保留旧快照且不报失败
+  const kept = await request('/api/refresh', { accountId: otherId });
+  assert.equal(kept.status, 200);
+  const keptView = JSON.parse(kept.text).state.accounts.find(account => account.id === otherId);
+  assert.equal(keptView.quota.primary.remainingPercent, 62);
+  assert.equal(keptView.quotaStatus, null);
+  cloudFailure = true;
+  for (const id of [state.active.id, otherId]) {
     const response = await request('/api/refresh', { accountId: id });
     assert.equal(response.status, 409);
     const result = JSON.parse(response.text).state.accounts.find(account => account.id === id);
     assert.equal(result.quota.primary.remainingPercent, 62);
     assert.equal(result.quota.secondary.remainingPercent, 78);
     assert.equal(result.quotaStatus, '额度同步失败');
-    if (id === otherId) cloudFailure = true;
   }
   for (const email of [BEFORE, AFTER]) {
     const record = manager.loadStore().accounts[email];

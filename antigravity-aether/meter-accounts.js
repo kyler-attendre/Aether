@@ -2840,7 +2840,17 @@ function createAccountsManager(options = {}) {
         const prevSnap = targetRec.quotaSnapshot || null;
         const prevAtMs = targetRec.lastQuotaUpdatedAtMs || null;
         const scopeKey = buildAccountScopeKey(clean);
-        if (validateQuotaSnapshot) validateQuotaSnapshot(quotaData.snapshot, prevSnap, { isActive });
+        const verdict = validateQuotaSnapshot ? validateQuotaSnapshot(quotaData.snapshot, prevSnap, { isActive }) : null;
+        if (verdict === 'keep_previous') {
+          targetRec.lastQuotaError = null;
+          targetRec.lastQuotaErrorMeta = null;
+          if (!fromHost) {
+            targetRec.authInvalid = false;
+            targetRec.authError = null;
+          }
+          saveStore(freshStore);
+          return { ok: true, keptPrevious: true, account: sanitizeAccountForView(targetRec, freshStore.activeAccountEmail) };
+        }
         const verified = !opts.mockQuotaSnapshot && (fromHost || verifyQuotaIdentity);
         const nextSnap = verified ? { ...quotaData.snapshot, accountScopeKey: scopeKey } : quotaData.snapshot;
 

@@ -72,6 +72,8 @@ function validateGeminiQuota(snapshot, previous, { isActive }) {
       if (!replacement) return key !== 'quota';
       return window.resetAtMs && !replacement.resetAtMs;
     })) {
+      // 非当前账号走 CloudCode，只拿得到单一 quota 桶；保留上次更完整的快照，不算失败。
+      if (!isActive) return 'keep_previous';
       throw new Error('本次刷新缺少已有的 Gemini 额度窗口或重置时间');
     }
   }
