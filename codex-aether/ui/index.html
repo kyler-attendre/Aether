@@ -80,6 +80,7 @@
       <div id="oauth-banner" class="banner hidden">
         <span class="spinner" aria-hidden="true"></span>
         <span id="oauth-banner-text">等待浏览器完成 OpenAI 登录…</span>
+        <button id="oauth-banner-close" class="btn small ghost hidden">知道了</button>
       </div>
 
       <div id="accounts-list" class="account-list"></div>
@@ -110,10 +111,10 @@
             <option value="secondary">7 天窗口</option>
           </select>
         </span>
-        剩余低于
-        <input type="number" id="rule-threshold" class="inline-num" min="0" max="95" step="5" value="10" />%
+        剩余 ≤
+        <input type="number" id="rule-threshold" class="inline-num" min="0" max="95" step="1" value="10" />%
         时，切到下一个候选账号；两次切换至少间隔
-        <input type="number" id="rule-cooldown" class="inline-num" min="1" max="1440" step="5" value="15" />
+        <input type="number" id="rule-cooldown" class="inline-num" min="1" max="1440" step="1" value="15" />
         分钟。
       </p>
 

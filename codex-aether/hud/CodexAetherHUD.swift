@@ -9,6 +9,14 @@ struct QuotaWindowData: Decodable {
     let resetAtMs: Double?
 }
 
+extension QuotaWindowData {
+    /// 重置时间已过时旧百分比失效，等新读数。
+    var currentPercent: Double? {
+        if let resetAtMs, resetAtMs > 0, resetAtMs <= Date().timeIntervalSince1970 * 1000 { return nil }
+        return remainingPercent
+    }
+}
+
 struct QuotaSnapshotData: Decodable {
     let primary: QuotaWindowData?
     let secondary: QuotaWindowData?
@@ -17,6 +25,7 @@ struct QuotaSnapshotData: Decodable {
 struct AccountSummaryData: Decodable {
     let id: String
     let email: String
+    let stale: Bool?
     let planType: String?
     let isActive: Bool
     let quota: QuotaSnapshotData?
@@ -64,8 +73,7 @@ struct AetherInk {
 final class QuotaPillView: NSView {
     var primaryPct: Double? = nil
     var secondaryPct: Double? = nil
-    var accountCount: Int = 0
-    var activeEmail: String = ""
+    var isStale: Bool = false
     var isHovered: Bool = false
 
     var onClick: (() -> Void)?
@@ -165,7 +173,7 @@ final class QuotaPillView: NSView {
             let start = -CGFloat.pi / 2
             let end = start + CGFloat(clamped / 100.0) * 2 * .pi
             ctx.setLineCap(.round)
-            ctx.setStrokeColor(quotaRingColor(percent: clamped, isDark: ink.isDark).cgColor)
+            ctx.setStrokeColor((isStale ? ink.ink3 : quotaRingColor(percent: clamped, isDark: ink.isDark)).cgColor)
             ctx.addArc(center: center, radius: radius, startAngle: start, endAngle: end, clockwise: false)
             ctx.strokePath()
         }
@@ -177,7 +185,7 @@ final class QuotaPillView: NSView {
         drawRing(center: CGPoint(x: cx + 6.5, y: cy), radius: 5.5, lineWidth: 2.2, pct: pct, ink: ink)
         cx += 13 + 6
         let lAttr: [NSAttributedString.Key: Any] = [.font: QuotaPillView.lblFont, .foregroundColor: ink.ink3]
-        let vAttr: [NSAttributedString.Key: Any] = [.font: QuotaPillView.numFont, .foregroundColor: ink.ink]
+        let vAttr: [NSAttributedString.Key: Any] = [.font: QuotaPillView.numFont, .foregroundColor: isStale ? ink.ink3 : ink.ink]
         let lSize = (label as NSString).size(withAttributes: lAttr)
         (label as NSString).draw(at: NSPoint(x: cx, y: cy - lSize.height / 2 + 0.5), withAttributes: lAttr)
         cx += lSize.width + 4
@@ -223,7 +231,7 @@ final class PopoverPanel: NSPanel {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate {
     private let codexBundleId = "com.openai.codex"
-    private let daemonBaseURL = "http://127.0.0.1:58325"
+    private let daemonBaseURL = "http://127.0.0.1:\(ProcessInfo.processInfo.environment["CODEX_AETHER_PORT"] ?? "58325")"
     private let rightInsetKey = "CodexAetherRightInset"
 
     private var statusItem: NSStatusItem!
@@ -237,7 +245,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private var globalClickMonitor: Any?
     private var localKeyMonitor: Any?
 
-    private var currentState: DaemonStateData?
     private var lastCodexWindowFrame: NSRect?
     private var rightInset: CGFloat = 230
     private var desiredPanelHeight: CGFloat = 560
@@ -257,11 +264,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         fetchDaemonState()
         updatePillPosition()
 
+        // 服务刚启动时首次同步尚未完成，稍后再取一次
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.fetchDaemonState() }
+
         stateTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             self?.fetchDaemonState()
         }
         trackTimer = Timer.scheduledTimer(withTimeInterval: 0.16, repeats: true) { [weak self] _ in
-            self?.updatePillPosition()
+            guard let self else { return }
+            self.updatePillPosition()
+            // 到点立即作废旧百分比，不等下一次轮询
+            if let nextReset = self.nextReset, nextReset <= Date(), let state = self.shownState { self.applyState(state) }
         }
     }
 
@@ -279,9 +292,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     /// 菜单栏：一个按最低余量着色的小圆点 + 「79 · 87」，安静、不抢眼。
-    private func menuBarTitle(p: Double?, s: Double?) -> NSAttributedString {
+    private func menuBarTitle(p: Double?, s: Double?, stale: Bool = false) -> NSAttributedString {
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        let vals = [p, s].compactMap { $0 }
+        let vals = stale ? [] : [p, s].compactMap { $0 }
         let dotColor = vals.isEmpty ? NSColor.tertiaryLabelColor : quotaRingColor(percent: vals.min(), isDark: NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
         let out = NSMutableAttributedString()
         out.append(NSAttributedString(string: "●", attributes: [
@@ -292,7 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         let num: (Double?) -> String = { $0.map { "\(Int(round($0)))" } ?? "—" }
         out.append(NSAttributedString(string: " \(num(p)) · \(num(s))", attributes: [
             .font: font,
-            .foregroundColor: NSColor.labelColor,
+            .foregroundColor: stale ? NSColor.tertiaryLabelColor : NSColor.labelColor,
         ]))
         return out
     }
@@ -417,9 +430,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
     private func setupObservers() {
         let nc = NSWorkspace.shared.notificationCenter
-        nc.addObserver(self, selector: #selector(workspaceDidChange), name: NSWorkspace.didActivateApplicationNotification, object: nil)
-        nc.addObserver(self, selector: #selector(workspaceDidChange), name: NSWorkspace.didHideApplicationNotification, object: nil)
-        nc.addObserver(self, selector: #selector(workspaceDidChange), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+        nc.addObserver(self, selector: #selector(workspaceDidChange(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        nc.addObserver(self, selector: #selector(workspaceDidChange(_:)), name: NSWorkspace.didHideApplicationNotification, object: nil)
+        nc.addObserver(self, selector: #selector(workspaceDidChange(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
 
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self = self, self.popoverPanel.isVisible else { return }
@@ -438,8 +451,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
     }
 
-    @objc private func workspaceDidChange() {
+    @objc private func workspaceDidChange(_ notification: Notification) {
         updatePillPosition()
+        // 切号会重启客户端，立刻重新读取，避免仍显示上一个账号的额度
+        let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        if app?.bundleIdentifier == codexBundleId { fetchDaemonState() }
     }
 
     // MARK: - Window Tracking
@@ -611,7 +627,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     @objc private func menuQuit() {
-        NSApp.terminate(nil)
+        // 登录项会自动拉起退出的进程，先卸载本次登录的任务才能真正退出；下次登录仍会启动
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        task.arguments = ["bootout", "gui/\(getuid())/com.attendre.codex-aether"]
+        try? task.run()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { NSApp.terminate(nil) }
     }
 
     // MARK: - Daemon State Polling
@@ -621,6 +642,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private func showDaemonUnavailable() {
         consecutiveFailures += 1
         guard consecutiveFailures >= 2 else { return } // 偶发一次失败不闪烁
+        nextReset = nil
         pillView.primaryPct = nil
         pillView.secondaryPct = nil
         pillView.needsDisplay = true
@@ -642,25 +664,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             }
             DispatchQueue.main.async {
                 self.consecutiveFailures = 0
-                self.currentState = parsed
-                let p = parsed.active?.quota?.primary?.remainingPercent
-                let s = parsed.active?.quota?.secondary?.remainingPercent
-                self.pillView.primaryPct = p
-                self.pillView.secondaryPct = s
-                self.pillView.accountCount = parsed.accounts.count
-                self.pillView.activeEmail = parsed.active?.email ?? ""
-                self.pillView.needsDisplay = true
-
-                if let codexFrame = self.lastCodexWindowFrame, self.pillPanel.isVisible {
-                    self.applyPillFrame(codexFrame: codexFrame)
-                }
-
-                let pText = QuotaPillView.valueText(p)
-                let sText = QuotaPillView.valueText(s)
-                self.statusItem.button?.attributedTitle = self.menuBarTitle(p: p, s: s)
-                self.statusItem.button?.toolTip = parsed.active.map { "\($0.email) · 5h \(pText) / 7d \(sText)" } ?? "Codex Aether"
+                self.applyState(parsed)
             }
         }.resume()
+    }
+
+    private var shownState: DaemonStateData?
+    private var nextReset: Date?
+
+    private func applyState(_ parsed: DaemonStateData) {
+        shownState = parsed
+        nextReset = [parsed.active?.quota?.primary, parsed.active?.quota?.secondary]
+            .compactMap { $0?.resetAtMs.map { Date(timeIntervalSince1970: $0 / 1000) } }
+            .filter { $0 > Date() }.min()
+        // 没能更新的数字变灰，不当成当前额度显示
+        let stale = parsed.active?.stale ?? false
+        let quota = parsed.active?.quota
+        let p = quota?.primary?.currentPercent
+        let s = quota?.secondary?.currentPercent
+        self.pillView.primaryPct = p
+        self.pillView.secondaryPct = s
+        self.pillView.isStale = stale
+        self.pillView.needsDisplay = true
+
+        if let codexFrame = self.lastCodexWindowFrame, self.pillPanel.isVisible {
+            self.applyPillFrame(codexFrame: codexFrame)
+        }
+
+        let pText = QuotaPillView.valueText(p)
+        let sText = QuotaPillView.valueText(s)
+        self.statusItem.button?.attributedTitle = self.menuBarTitle(p: p, s: s, stale: stale)
+        self.statusItem.button?.toolTip = parsed.active.map { "\($0.email) · \(stale ? "未能更新，上次 " : "")5h \(pText) / 7d \(sText)" } ?? "Codex Aether"
     }
 }
 

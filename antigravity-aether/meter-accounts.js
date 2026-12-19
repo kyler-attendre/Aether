@@ -623,7 +623,7 @@ function ensureDir(dirPath) {
 function atomicWriteJson(filePath, obj) {
   ensureDir(path.dirname(filePath));
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(obj, null, 2), 'utf8');
+  fs.writeFileSync(tmpPath, JSON.stringify(obj, null, 2), { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tmpPath, filePath);
 }
 
@@ -1060,12 +1060,24 @@ function createDefaultSystemCredentialStore(dirs = {}) {
 
     readMacKeychainCredential() {
       if (process.platform !== 'darwin') return null;
+      this.macKeychainReadError = null;
       try {
         const out = execFileSync('/usr/bin/security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w'], { encoding: 'utf8', timeout: 4000 }).trim();
         const raw = out.startsWith('go-keyring-base64:') ? Buffer.from(out.slice('go-keyring-base64:'.length), 'base64').toString('utf8') : out;
         try { return JSON.parse(raw); } catch { return raw; }
-      } catch {
+      } catch (e) {
+        // 44 = 条目不存在；其他错误是读取失败，不能当成“原本没有登录”
+        this.macKeychainReadError = e.status === 44 ? null : (e.message || '钥匙串读取失败');
         return null;
+      }
+    },
+
+    deleteMacKeychainCredential() {
+      try {
+        execFileSync('/usr/bin/security', ['delete-generic-password', '-s', 'gemini', '-a', 'antigravity'], { timeout: 5000, stdio: 'ignore' });
+        return { ok: true };
+      } catch (e) {
+        return e.status === 44 ? { ok: true } : { ok: false, error: e.message };
       }
     },
 
@@ -1082,11 +1094,13 @@ function createDefaultSystemCredentialStore(dirs = {}) {
     },
 
     captureSnapshot() {
+      const macCred = this.readMacKeychainCredential();
+      if (this.macKeychainReadError) throw new Error('无法读取当前登录凭据，未做任何改动');
       const snap = {
         capturedAtMs: Date.now(),
         platform: process.platform,
         winCred: this.readWindowsSystemCredential(),
-        macCred: this.readMacKeychainCredential(),
+        macCred,
         desktopDbRows: readStateDbItems(desktopDbPath, [
           'antigravityUnifiedStateSync.oauthToken',
           'antigravityUnifiedStateSync.userStatus',
@@ -1105,7 +1119,7 @@ function createDefaultSystemCredentialStore(dirs = {}) {
       return snap;
     },
 
-    applyCredential({ email, name, accessToken, refreshToken, expiresAt, idToken }) {
+    applyCredential({ email, name, accessToken, refreshToken, expiresAt, idToken, fromRefreshToken, keepOtherCli = false }) {
       const expiryMs = expiresAt ? Date.parse(expiresAt) : Date.now() + 3600000;
       const expirySeconds = Math.floor((Number.isFinite(expiryMs) ? expiryMs : Date.now() + 3600000) / 1000);
       const isoExpiry = new Date(expirySeconds * 1000).toISOString();
@@ -1151,8 +1165,15 @@ function createDefaultSystemCredentialStore(dirs = {}) {
         stepResults.desktopDb = writeStateDbItems(desktopDbPath, dbEntries);
         if (!stepResults.desktopDb.ok) return { ok: false, stage: 'desktop_state_db', ...stepResults };
       }
+      // IDE 和 CLI 可以各自登录，即使邮箱相同也是另一份登录；只同步令牌与切换前桌面登录一致的位置
+      const follows = refresh => !keepOtherCli || !refresh || refresh === fromRefreshToken;
+      const tokenFileFollows = file => follows(readJsonSafe(file, null)?.token?.refresh_token);
       if (fs.existsSync(ideDbPath)) {
-        stepResults.ideDb = writeStateDbItems(ideDbPath, dbEntries);
+        const key = 'antigravityUnifiedStateSync.oauthToken';
+        const saved = keepOtherCli ? readStateDbItems(ideDbPath, [key])[key] : null;
+        if (!saved || follows(parseUnifiedOAuthTokenTopicBase64(saved)?.refreshToken)) {
+          stepResults.ideDb = writeStateDbItems(ideDbPath, dbEntries);
+        }
       }
 
       // 3. CLI ~/.gemini 文件同步
@@ -1163,21 +1184,24 @@ function createDefaultSystemCredentialStore(dirs = {}) {
         if (prevGa.active && prevGa.active.toLowerCase() !== email.toLowerCase() && !oldList.includes(prevGa.active)) {
           oldList.push(prevGa.active);
         }
-        atomicWriteJson(googleAccountsPath, { active: email, old: oldList });
+        // Gemini CLI 单独登录了别的账号时保持不动，否则会丢掉那份登录
+        if (follows(readJsonSafe(oauthCredsPath, null)?.refresh_token)) {
+          atomicWriteJson(googleAccountsPath, { active: email, old: oldList });
 
-        atomicWriteJson(oauthCredsPath, {
-          access_token: accessToken,
-          refresh_token: refreshToken,
-          token_type: 'Bearer',
-          expiry_date: expirySeconds * 1000,
-          scope: ANTIGRAVITY_OAUTH_SCOPES.join(' '),
-          ...(idToken ? { id_token: idToken } : {})
-        });
+          atomicWriteJson(oauthCredsPath, {
+            access_token: accessToken,
+            refresh_token: refreshToken,
+            token_type: 'Bearer',
+            expiry_date: expirySeconds * 1000,
+            scope: ANTIGRAVITY_OAUTH_SCOPES.join(' '),
+            ...(idToken ? { id_token: idToken } : {})
+          });
+        }
 
-        if (fs.existsSync(path.dirname(cliTokenPath))) {
+        if (fs.existsSync(path.dirname(cliTokenPath)) && tokenFileFollows(cliTokenPath)) {
           fs.writeFileSync(cliTokenPath, JSON.stringify(systemPayload, null, 2), 'utf8');
         }
-        if (fs.existsSync(jetskiTokenPath)) {
+        if (fs.existsSync(jetskiTokenPath) && tokenFileFollows(jetskiTokenPath)) {
           fs.writeFileSync(jetskiTokenPath, JSON.stringify(systemPayload, null, 2), 'utf8');
         }
         stepResults.cliFiles = { ok: true };
@@ -1191,16 +1215,17 @@ function createDefaultSystemCredentialStore(dirs = {}) {
     restoreSnapshot(snap) {
       if (!snap || typeof snap !== 'object') return { ok: false, error: '无有效回滚快照' };
       try {
+        const results = [];
         if (process.platform === 'win32' && snap.winCred) {
-          this.writeWindowsSystemCredential(snap.winCred);
-        } else if (process.platform === 'darwin' && snap.macCred) {
-          this.writeMacKeychainCredential(snap.macCred);
+          results.push(this.writeWindowsSystemCredential(snap.winCred));
+        } else if (process.platform === 'darwin') {
+          results.push(snap.macCred ? this.writeMacKeychainCredential(snap.macCred) : this.deleteMacKeychainCredential());
         }
         if (fs.existsSync(desktopDbPath) && snap.desktopDbRows) {
-          writeStateDbItems(desktopDbPath, snap.desktopDbRows);
+          results.push(writeStateDbItems(desktopDbPath, snap.desktopDbRows));
         }
         if (fs.existsSync(ideDbPath) && snap.ideDbRows) {
-          writeStateDbItems(ideDbPath, snap.ideDbRows);
+          results.push(writeStateDbItems(ideDbPath, snap.ideDbRows));
         }
         if (snap.googleAccountsRaw !== null) fs.writeFileSync(googleAccountsPath, snap.googleAccountsRaw, 'utf8');
         else if (fs.existsSync(googleAccountsPath)) { try { fs.unlinkSync(googleAccountsPath); } catch { } }
@@ -1216,7 +1241,8 @@ function createDefaultSystemCredentialStore(dirs = {}) {
         } else if (snap.cliTokenRaw === null && fs.existsSync(cliTokenPath)) {
           try { fs.unlinkSync(cliTokenPath); } catch { }
         }
-        return { ok: true };
+        const failed = results.find(item => item?.ok === false);
+        return failed ? { ok: false, error: failed.error || '凭据恢复不完整' } : { ok: true };
       } catch (e) {
         return { ok: false, error: e.message };
       }
@@ -1473,7 +1499,8 @@ async function fetchAccountQuotaViaCloudCode(accessToken, options = {}) {
   const proxyConfigOptions = options.proxyConfigOptions || {};
   const quotaStage = options.stage || 'quota_fetch';
   const nowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
-  const ua = `antigravity/2.33.0 ${process.platform === 'win32' ? 'windows' : process.platform}/${process.arch === 'x64' ? 'amd64' : process.arch}`;
+  // Google 按客户端标识决定返回内容：旧标识拿不到 Gemini 的 5h / 7d 分组。
+  const ua = options.userAgent || `antigravity/2.33.0 ${process.platform === 'win32' ? 'windows' : process.platform}/${process.arch === 'x64' ? 'amd64' : process.arch}`;
   const headers = {
     Authorization: `Bearer ${accessToken}`,
     'User-Agent': ua,
@@ -1511,7 +1538,7 @@ async function fetchAccountQuotaViaCloudCode(accessToken, options = {}) {
           projectId = loadRes.json.cloudaicompanionProject.id;
         }
         tierId = loadRes.json.paidTier?.id || loadRes.json.currentTier?.id || null;
-      } else if (loadRes.status === 401 || loadRes.status === 403) {
+      } else if (loadRes.status === 401) {
         const err = attachStageErrorMeta(
           new Error(`CloudCode 鉴权失效 (HTTP ${loadRes.status})`),
           quotaStage,
@@ -1554,7 +1581,8 @@ async function fetchAccountQuotaViaCloudCode(accessToken, options = {}) {
         st,
         availRes.diagnostics || summaryRes.diagnostics
       );
-      if (st === 401 || st === 403) err.isAuthInvalid = true;
+      // 403 是服务拒绝访问，不代表登录失效
+      if (st === 401) err.isAuthInvalid = true;
       throw err;
     }
 
@@ -1627,6 +1655,7 @@ async function fetchAccountQuotaViaCloudCode(accessToken, options = {}) {
     tierId,
     tierName: snapshot?.planStatus?.tierName || tierId || null,
     snapshot,
+    summaryStatus: summaryRes.status,
     fetchedAtMs: nowMs
   };
 }
@@ -1665,6 +1694,8 @@ function createAccountsManager(options = {}) {
   const debounceState = new Map(); // accountKey -> { firstSeenMs }
   const autoSwitchDiagThrottle = new Map(); // diagKey -> lastLoggedAtMs
   let inFlightSwitch = null;
+  let loggedOutStreak = 0;
+  let pendingRestoreSnapshot = null; // 重启验证失败时恢复切换前的原样，包括“原本未登录”
 
   function logAutoSwitchDiag(store, stage, details = {}, minIntervalMs = 60000) {
     const key = `${stage}|${details.reason || ''}`;
@@ -1732,8 +1763,15 @@ function createAccountsManager(options = {}) {
   }
 
   function loadStore() {
-    const raw = readJsonSafe(storePath, null);
-    if (!raw || typeof raw !== 'object') {
+    let raw = null;
+    if (fs.existsSync(storePath)) {
+      // 读取失败不能当成空账号库：随后的任何一次保存都会抹掉全部已存登录
+      try { raw = JSON.parse(fs.readFileSync(storePath, 'utf8')); } catch { }
+      if (!raw || typeof raw !== 'object') {
+        throw Object.assign(new Error('账号库读取失败，已停止写入以保护已保存的账号'), { status: 503 });
+      }
+    }
+    if (!raw) {
       return {
         version: 1,
         activeAccountEmail: null,
@@ -1939,13 +1977,18 @@ function createAccountsManager(options = {}) {
     }
     let hostEmail = '';
     let clientProcessId = null;
+    let loggedOut = false;
     if (typeof getHostUserStatusFn === 'function') {
       try {
         const status = await getHostUserStatusFn();
         hostEmail = normalizeEmail(status?.email || status?.userStatus?.email || '');
         clientProcessId = status?.clientProcessId ?? null;
+        loggedOut = status?.loggedOut === true;
       } catch { }
     }
+    // 启动瞬间也会短暂没有身份，连续两次才认定为已退出登录
+    // 退出登录后紧接着关掉客户端时，之后都读不到状态，沿用上一次的观察
+    loggedOutStreak = loggedOut || (!hostEmail && clientProcessId === null && loggedOutStreak) ? loggedOutStreak + 1 : 0;
     const paths = credStore.getPaths();
     let dbEmail = '';
     if (paths.desktopDbPath && fs.existsSync(paths.desktopDbPath)) {
@@ -1961,7 +2004,8 @@ function createAccountsManager(options = {}) {
     const ga = readJsonSafe(paths.googleAccountsPath, null);
     if (ga?.active) gaEmail = normalizeEmail(ga.active);
 
-    const resolved = hostEmail || dbEmail || gaEmail || null;
+    // 数据库和 CLI 里的邮箱可能是旧的或属于另一处登录；独立面板只认客户端自己报告的身份，读不到时沿用已知账号
+    const resolved = verifyQuotaIdentity ? (hostEmail || null) : (hostEmail || dbEmail || gaEmail || null);
     const switchStore = loadStore();
     const pending = switchStore.autoSwitchStatus.lastResult;
     if (pending?.restartPending) {
@@ -2018,14 +2062,27 @@ function createAccountsManager(options = {}) {
           }
         };
         debounceState.clear();
+        pendingRestoreSnapshot = null;
         saveStore(switchStore);
       } else {
         let rolledBack = Boolean(fromEmailNorm && hostEmail === fromEmailNorm);
-        if (fromEmailNorm && switchStore.accounts[fromEmailNorm]?.credential?.refreshToken) {
+        // 等待期间用户可能已自行登录其他账号：系统里不再是本次写入的凭据时，绝不覆盖
+        const installed = credStore.readMacKeychainCredential?.() || credStore.readWindowsSystemCredential?.();
+        const installedRefresh = installed?.token?.refresh_token;
+        const targetRefresh = switchStore.accounts[targetEmailNorm]?.credential?.refreshToken;
+        const superseded = Boolean(hostEmail && hostEmail !== fromEmailNorm && hostEmail !== targetEmailNorm)
+          || Boolean(installedRefresh && targetRefresh && installedRefresh !== targetRefresh)
+          // 凭据已被移除：用户在新客户端里退出了登录
+          || (verifyQuotaIdentity && process.platform === 'darwin' && !installed && !credStore.macKeychainReadError);
+        if (!superseded && pendingRestoreSnapshot) {
+          rolledBack = Boolean(credStore.restoreSnapshot(pendingRestoreSnapshot)?.ok !== false) || rolledBack;
+        } else if (!superseded && fromEmailNorm && switchStore.accounts[fromEmailNorm]?.credential?.refreshToken) {
           try {
             const origCred = switchStore.accounts[fromEmailNorm].credential;
             const rb = credStore.applyCredential({
               email: fromEmailNorm,
+              fromRefreshToken: targetRefresh,
+              keepOtherCli: verifyQuotaIdentity,
               name: switchStore.accounts[fromEmailNorm].name,
               accessToken: origCred.accessToken,
               refreshToken: origCred.refreshToken,
@@ -2035,6 +2092,7 @@ function createAccountsManager(options = {}) {
             rolledBack = Boolean(rb?.ok) || rolledBack;
           } catch { }
         }
+        pendingRestoreSnapshot = null;
         const failReason = newProcessWrongAccount
           ? `客户端重启后仍回报 ${hostEmail}，未切换至 ${targetEmailNorm || '目标账号'}${rolledBack ? '，已回滚原账号凭据' : ''}`
           : `客户端重启验证超时，未确认切换到 ${targetEmailNorm || '目标账号'}${rolledBack ? '，已回滚原账号凭据' : ''}`;
@@ -2065,9 +2123,19 @@ function createAccountsManager(options = {}) {
         }
       }
     }
+      if (loggedOutStreak >= 2 && switchStore.activeAccountEmail) {
+        closeActiveAccountSessions(switchStore, Date.now());
+        switchStore.activeAccountEmail = null;
+        saveStore(switchStore);
+      }
       if (resolved) {
         const store = switchStore;
         let dirty = false;
+        if (verifyQuotaIdentity && hostEmail && !store.accounts[hostEmail]) {
+          // 客户端已登录但尚未收录：先建立只读记录，让本地额度可以显示
+          upsertAccountRecord(store, { email: hostEmail, source: 'client_auto_detected', credential: {} });
+          dirty = true;
+        }
         if (store.activeAccountEmail !== resolved) {
           store.activeAccountEmail = resolved;
           dirty = true;
@@ -2105,6 +2173,7 @@ function createAccountsManager(options = {}) {
       const winCred = credStore.readWindowsSystemCredential();
       const macCred = credStore.readMacKeychainCredential();
       const osCred = winCred || macCred || null;
+      if (verifyQuotaIdentity && credStore.macKeychainReadError) return { ok: false, error: '暂时无法读取钥匙串里的登录，请重试' };
       const dbItems = fs.existsSync(paths.desktopDbPath)
         ? readStateDbItems(paths.desktopDbPath, ['antigravityUnifiedStateSync.oauthToken', 'antigravityUnifiedStateSync.userStatus'])
         : {};
@@ -2113,12 +2182,16 @@ function createAccountsManager(options = {}) {
       const cliCreds = readJsonSafe(paths.oauthCredsPath, null);
       const ga = readJsonSafe(paths.googleAccountsPath, null);
 
-      let accessToken = osCred?.token?.access_token || dbTok?.accessToken || cliCreds?.access_token || '';
-      const refreshToken = osCred?.token?.refresh_token || dbTok?.refreshToken || cliCreds?.refresh_token || '';
-      const idToken = osCred?.id_token || dbTok?.idToken || cliCreds?.id_token || '';
-      const expiresAt = osCred?.token?.expiry
-        || (dbTok?.expirySeconds ? new Date(dbTok.expirySeconds * 1000).toISOString() : null)
-        || (cliCreds?.expiry_date ? new Date(cliCreds.expiry_date).toISOString() : null);
+      // 各处可能残留不同账号的登录，只能整组取自同一来源，不能逐字段拼接
+      const credential = [
+        { accessToken: osCred?.token?.access_token, refreshToken: osCred?.token?.refresh_token, idToken: osCred?.id_token, expiresAt: osCred?.token?.expiry },
+        { accessToken: dbTok?.accessToken, refreshToken: dbTok?.refreshToken, idToken: dbTok?.idToken,
+          expiresAt: dbTok?.expirySeconds ? new Date(dbTok.expirySeconds * 1000).toISOString() : null },
+        { accessToken: cliCreds?.access_token, refreshToken: cliCreds?.refresh_token, idToken: cliCreds?.id_token,
+          expiresAt: cliCreds?.expiry_date ? new Date(cliCreds.expiry_date).toISOString() : null }
+      ].slice(0, verifyQuotaIdentity ? 2 : 3) // Gemini CLI 的登录不代表 Antigravity 当前账号
+        .find(item => item.accessToken || item.refreshToken) || {};
+      let { accessToken = '', refreshToken = '', idToken = '', expiresAt = null } = credential;
 
       if (!refreshToken && !accessToken) {
         return { ok: false, error: '当前本机未检测到可用 Antigravity 登录凭据' };
@@ -2126,6 +2199,44 @@ function createAccountsManager(options = {}) {
 
       let email = dbUser?.email || decodeJwtEmail(idToken) || normalizeEmail(ga?.active || '');
       let name = dbUser?.name || '';
+      let hostEmail = '';
+      let hostLoggedOut = false;
+      if (verifyQuotaIdentity) {
+        // 本地记录的邮箱可能与钥匙串里的令牌不是同一账号，以 Google 返回的归属为准
+        try {
+          // 总是实际换发一次：能换发才说明这份登录值得保存，不会用作废的旧登录覆盖已有记录
+          if (refreshToken) {
+            let refreshed = null;
+            let refreshError = null;
+            for (const cfg of resolveAllAntigravityOAuthConfigs(oauthResolveOpts)) {
+              try { refreshed = await refreshOAuthAccessToken(refreshToken, customFetch, cfg); break; } catch (e) { if (!refreshError || (e.isAuthInvalid && !e.isClientMismatch)) refreshError = e; }
+            }
+            if (!refreshed && (!accessToken || (refreshError?.isAuthInvalid && !refreshError.isClientMismatch))) {
+              throw refreshError || new Error('无法刷新登录凭据');
+            }
+            if (refreshed) {
+              accessToken = refreshed.accessToken;
+              refreshToken = refreshed.refreshToken || refreshToken;
+              expiresAt = refreshed.expiresAt || expiresAt;
+              idToken = refreshed.idToken || idToken;
+            }
+          }
+          const info = await fetchGoogleUserInfo(accessToken, customFetch);
+          name = email === info.email ? (name || info.name) : info.name;
+          email = info.email;
+        } catch (e) {
+          return { ok: false, authInvalid: Boolean(e.isAuthInvalid), error: `无法确认当前登录所属账号：${e.message}` };
+        }
+        try {
+          const status = await getHostUserStatusFn?.();
+          hostEmail = normalizeEmail(status?.email || '');
+          hostLoggedOut = status?.loggedOut === true;
+        } catch { }
+        if (hostLoggedOut) return { ok: false, loggedOut: true, error: 'Antigravity 当前未登录，没有可同步的账号' };
+        if (hostEmail && hostEmail !== email) {
+          return { ok: false, accountMismatch: true, error: `本机保存的登录属于 ${email}，与客户端正在使用的 ${hostEmail} 不一致，请用“添加账号”登录` };
+        }
+      }
       if (!email && typeof getHostUserStatusFn === 'function') {
         try {
           const hs = await getHostUserStatusFn();
@@ -2154,13 +2265,15 @@ function createAccountsManager(options = {}) {
         authError: null,
         lastUsedAtMs: nowMs
       });
-      store.activeAccountEmail = email;
-      recordVerifiedAccountSession(store, {
-        email,
-        nowMs,
-        source: 'desktop',
-        evidence: 'client_import'
-      });
+      if (!hostEmail || hostEmail === email) {
+        store.activeAccountEmail = email;
+        recordVerifiedAccountSession(store, {
+          email,
+          nowMs,
+          source: 'desktop',
+          evidence: 'client_import'
+        });
+      }
       saveStore(store);
       return { ok: true, account: sanitizeAccountForView(store.accounts[email], store.activeAccountEmail) };
     }
@@ -2291,7 +2404,7 @@ function createAccountsManager(options = {}) {
               const errParam = reqUrl.searchParams.get('error');
               const codeParam = reqUrl.searchParams.get('code');
               const stParam = reqUrl.searchParams.get('state');
-              if (errParam) {
+              if (errParam && stParam === stateStr) {
                 res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
                 res.end('<html><body><h3>OAuth 授权失败</h3><p>您可以关闭此标签页。</p></body></html>');
                 if (!settled) {
@@ -2376,7 +2489,13 @@ function createAccountsManager(options = {}) {
               });
               const authUrl = `${OAUTH_AUTH_URL}?${params.toString()}`;
               if (typeof openExternal === 'function') {
-                Promise.resolve(openExternal(authUrl)).catch(() => { });
+                Promise.resolve(openExternal(authUrl)).catch(err => {
+                  if (settled) return;
+                  settled = true;
+                  clearTimeout(timer);
+                  try { s.close(); } catch { }
+                  reject(attachStageErrorMeta(new Error(`无法打开浏览器：${err.message}`), 'oauth_browser', '127.0.0.1', null, null));
+                });
               } else {
                 try {
                   const { shell } = require('electron');
@@ -2567,8 +2686,13 @@ function createAccountsManager(options = {}) {
       const expiresAtMs = rec.credential?.expiresAt ? Date.parse(rec.credential.expiresAt) : 0;
       const isNearExpiry = !rec.credential?.accessToken || !Number.isFinite(expiresAtMs) || (expiresAtMs - Date.now() < 5 * 60 * 1000);
       if (!isNearExpiry) {
-        if (verifyOwner) await verifyAccountTokenOwner(clean, rec.credential.accessToken);
-        return rec.credential;
+        try {
+          if (verifyOwner) await verifyAccountTokenOwner(clean, rec.credential.accessToken);
+          return rec.credential;
+        } catch (e) {
+          // 访问令牌可能提前作废，换发一次再下结论
+          if (e.httpStatus !== 401 || !rec.credential.refreshToken) throw e;
+        }
       }
       if (!rec.credential?.refreshToken) {
         throw Object.assign(new Error('缺少 refresh_token，需要重新授权'), { isAuthInvalid: true });
@@ -2812,7 +2936,11 @@ function createAccountsManager(options = {}) {
       try {
         const observed = !opts.mockQuotaSnapshot && isActive && getHostQuotaSnapshot
           ? await getHostQuotaSnapshot(clean, nowMs) : null;
-        const fromHost = Boolean(observed?.snapshot && normalizeEmail(observed.email) === clean);
+        let fromHost = Boolean(observed?.snapshot && normalizeEmail(observed.email) === clean);
+        if (fromHost && validateQuotaSnapshot && rec.credential?.refreshToken) {
+          // 本地返回不完整时改走云端，而不是直接判失败
+          try { validateQuotaSnapshot(observed.snapshot); } catch { fromHost = false; }
+        }
         let quotaData;
         if (opts.mockQuotaSnapshot) {
           quotaData = {
@@ -2823,11 +2951,14 @@ function createAccountsManager(options = {}) {
           };
         } else if (fromHost) {
           quotaData = observed;
+        } else if (isActive && verifyQuotaIdentity && !rec.credential?.refreshToken) {
+          throw new Error('Antigravity 未运行或暂未返回额度'); // 只有本地来源，读不到不等于登录失效
         } else {
           const freshCred = await ensureFreshTokenForAccount(clean, { verifyOwner: verifyQuotaIdentity });
           quotaData = await fetchAccountQuotaViaCloudCode(freshCred.accessToken, {
             email: clean,
             projectId: verifyQuotaIdentity ? undefined : rec.projectId,
+            userAgent: options.quotaUserAgent?.(),
             fetch: customFetch,
             nowMs
           });
@@ -2840,16 +2971,12 @@ function createAccountsManager(options = {}) {
         const prevSnap = targetRec.quotaSnapshot || null;
         const prevAtMs = targetRec.lastQuotaUpdatedAtMs || null;
         const scopeKey = buildAccountScopeKey(clean);
-        const verdict = validateQuotaSnapshot ? validateQuotaSnapshot(quotaData.snapshot, prevSnap, { isActive }) : null;
-        if (verdict === 'keep_previous') {
-          targetRec.lastQuotaError = null;
-          targetRec.lastQuotaErrorMeta = null;
-          if (!fromHost) {
-            targetRec.authInvalid = false;
-            targetRec.authError = null;
-          }
-          saveStore(freshStore);
-          return { ok: true, keptPrevious: true, account: sanitizeAccountForView(targetRec, freshStore.activeAccountEmail) };
+        try {
+          if (validateQuotaSnapshot) validateQuotaSnapshot(quotaData.snapshot);
+        } catch (e) {
+          // 模型列表成功但额度接口被拒绝时，保留真实的 HTTP 状态
+          if (quotaData.summaryStatus >= 400) Object.assign(e, { httpStatus: quotaData.summaryStatus });
+          throw e;
         }
         const verified = !opts.mockQuotaSnapshot && (fromHost || verifyQuotaIdentity);
         const nextSnap = verified ? { ...quotaData.snapshot, accountScopeKey: scopeKey } : quotaData.snapshot;
@@ -2876,7 +3003,7 @@ function createAccountsManager(options = {}) {
         targetRec.lastQuotaUpdatedAtMs = quotaData.fetchedAtMs || nowMs;
         targetRec.lastQuotaError = null;
         targetRec.lastQuotaErrorMeta = null;
-        if (!fromHost) {
+        if (!fromHost || !targetRec.credential?.refreshToken) {
           targetRec.authInvalid = false;
           targetRec.authError = null;
         }
@@ -3144,6 +3271,10 @@ function createAccountsManager(options = {}) {
         return { ok: false, error: `${cleanTarget} 授权已失效 (${targetRec.authError || 'invalid_grant'})，请重新授权后再切号`, authInvalid: true };
       }
 
+      if (verifyQuotaIdentity && targetRec.lastQuotaErrorMeta?.httpStatus === 403) {
+        return { ok: false, error: '目标账号被 Google 拒绝访问（HTTP 403），未切换' };
+      }
+
       // 正在生成保护：若检测到正在生成且未传 forceWhileBusy，等待安全时机或拒绝静默中断
       if (typeof checkHostBusyFn === 'function' && !opts.forceWhileBusy) {
         try {
@@ -3248,12 +3379,27 @@ function createAccountsManager(options = {}) {
           ? await options.getClientProcessId()
           : undefined;
 
+        // 写入会覆盖系统里现有的登录：它还没保存过就先收录，收录不了则不切换，否则再也切不回去。
+        // 已退出登录或已被 Google 吊销的凭据没有保留价值，不阻拦切换。
+        // 与回滚共用同一份快照，保证被覆盖的就是这里检查过的那份登录。
+        const currentSnapshot = credStore.captureSnapshot();
+        const installedRefresh = verifyQuotaIdentity && (currentSnapshot?.macCred || currentSnapshot?.winCred)?.token?.refresh_token;
+        const usable = rec => Boolean(rec?.credential?.refreshToken && !rec.authInvalid);
+        if (installedRefresh && !Object.values(loadStore().accounts).some(rec => usable(rec) && rec.credential.refreshToken === installedRefresh)) {
+          const imported = await importFromCurrentClient();
+          const disposable = imported.loggedOut || imported.authInvalid ||
+            (imported.accountMismatch && usable(loadStore().accounts[preActiveEmail]));
+          if (!imported.ok && !disposable) throw new Error(`无法保存当前账号的登录，已取消切换：${imported.error}`);
+        }
+
         // 4. 保存切换前系统凭据快照用于失败回滚（仅在确认切换生效后才切割账本活跃时段）
-        preSnap = credStore.captureSnapshot();
+        preSnap = currentSnapshot;
 
         // 5. 原子同步写入 OS 共享凭据、Desktop/IDE state.vscdb 及 CLI ~/.gemini
         const writeRes = credStore.applyCredential({
           email: cleanTarget,
+          fromRefreshToken: installedRefresh,
+          keepOtherCli: verifyQuotaIdentity,
           name: targetRec.name,
           accessToken: freshCred.accessToken,
           refreshToken: freshCred.refreshToken,
@@ -3363,6 +3509,7 @@ function createAccountsManager(options = {}) {
             return { ok: false, cancelled: true, rolledBack, reason: 'user_cancelled_restart', message: cancelMsg };
           }
           if (!result?.supported || result.ok === false) throw new Error(result?.error || '当前客户端无法自动重启');
+          if (verifyQuotaIdentity) pendingRestoreSnapshot = preSnap;
           return { ok: true, restartPending: true, verifiedEffective: false, message: '已准备切换账号，正在重启客户端' };
         }
         if (opts.requiresClientRestart) {
@@ -3820,6 +3967,7 @@ function createAccountsManager(options = {}) {
             const cAgeMs = cRec.lastQuotaUpdatedAtMs ? (nowMs - cRec.lastQuotaUpdatedAtMs) : Infinity;
             const ownerVerified = !verifyQuotaIdentity || cRec.quotaSnapshot?.accountScopeKey === buildAccountScopeKey(ce);
             if (!cRec.quotaSnapshot || !ownerVerified || cRec.lastQuotaError || cAgeMs > maxStaleMs) {
+              if (ctx.claimCandidateRefresh && !ctx.claimCandidateRefresh(ce)) continue;
               try {
                 await refreshAccountQuota(ce, { nowMs });
               } catch { }
@@ -3853,14 +4001,17 @@ function createAccountsManager(options = {}) {
         }
         const latestStatus = latestStore.autoSwitchStatus || (latestStore.autoSwitchStatus = {});
         const eligible = [];
+        // 前面逐个刷新可能耗时较久，按此刻重新计算读数年龄
+        const checkedAtMs = ctx.nowMs != null ? nowMs : Date.now();
         for (const ce of candidateEmails) {
           const cRec = latestStore.accounts[ce];
           if (!cRec || cRec.authInvalid) continue;
-          const cAgeMs = cRec.lastQuotaUpdatedAtMs ? (nowMs - cRec.lastQuotaUpdatedAtMs) : Infinity;
+          const cAgeMs = cRec.lastQuotaUpdatedAtMs ? (checkedAtMs - cRec.lastQuotaUpdatedAtMs) : Infinity;
           if (cRec.lastQuotaError || cAgeMs > maxStaleMs ||
               (verifyQuotaIdentity && cRec.quotaSnapshot?.accountScopeKey !== buildAccountScopeKey(ce))) continue;
           const cMetric = inspectPoolMetric(cRec.quotaSnapshot, cfg.poolKey, cfg.windowKey);
           if (!cMetric.ok) continue;
+          if (ctx.isCandidateUsable && !ctx.isCandidateUsable(cRec.quotaSnapshot)) continue;
           const cRem = cMetric.pct;
           const cUsed = Number.isFinite(cMetric.usedPct) ? cMetric.usedPct : (100 - cRem);
           const cStillLow = cfg.metricMode === 'used_pct'
@@ -4177,6 +4328,9 @@ function requestLanguageServerDirect(origin, csrfToken, method, timeoutMs = 4000
         },
         (res) => {
           const chunks = [];
+          // 客户端在响应途中退出时不会触发 end，必须单独收尾，否则调用方永远等待
+          res.on('error', reject);
+          res.on('close', () => reject(new Error(`${method} 响应中断`)));
           res.on('data', c => chunks.push(c));
           res.on('end', () => {
             const raw = Buffer.concat(chunks).toString('utf8');
@@ -4191,9 +4345,10 @@ function requestLanguageServerDirect(origin, csrfToken, method, timeoutMs = 4000
           });
         }
       );
-      req.setTimeout(Number(timeoutMs) || 4000, () => {
+      const deadline = setTimeout(() => {
         req.destroy(new Error(`${method} 请求超时`));
-      });
+      }, Number(timeoutMs) || 4000);
+      req.on('close', () => clearTimeout(deadline));
       req.on('error', reject);
       req.end(bodyStr);
     } catch (e) {
@@ -4411,6 +4566,7 @@ async function dispatchAccountsAction(mgr, payload = {}, options = {}) {
       return {
         ...(await mgr.switchActiveAccount(payload.email, {
           restartClient: options.restartClient,
+          preCommitCheck: options.preCommitCheck,
           requiresClientRestart: Boolean(options.requiresClientRestart),
           allowManualRestartPending: Boolean(options.allowManualRestartPending),
           forceWhileBusy: Boolean(payload.forceWhileBusy),

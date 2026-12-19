@@ -9,6 +9,12 @@ const crypto = require('node:crypto');
 const vm = require('node:vm');
 const { DatabaseSync } = require('node:sqlite');
 
+// 隔离用户目录：否则会读到本机 Antigravity 的真实数据，模型改名就会让断言失败
+const testHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-v089-home-'));
+process.env.HOME = testHome;
+process.env.USERPROFILE = testHome;
+process.on('exit', () => fs.rmSync(testHome, { recursive: true, force: true }));
+
 const core = require('./meter-core');
 const collector = require('./meter-collector');
 const liveHost = require('./live-host');

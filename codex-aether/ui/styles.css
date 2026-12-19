@@ -57,7 +57,7 @@ html, body {
   color: var(--ink);
   font: 13px/1.45 var(--font);
   -webkit-font-smoothing: antialiased;
-  overflow: hidden;
+  overflow-x: hidden;
   user-select: none;
   cursor: default;
 }
@@ -256,6 +256,7 @@ svg { display: block; }
   padding: 18px 4px;
 }
 
+.windows.stale .window-ring, .account.stale .ring { opacity: 0.4; }
 .windows-divider { background: var(--line); margin: 6px 0; }
 
 .window {
@@ -584,3 +585,5 @@ svg { display: block; }
 
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes rise { from { opacity: 0; transform: translate(-50%, 6px); } }
+
+.banner #oauth-banner-close { margin-left: auto; }

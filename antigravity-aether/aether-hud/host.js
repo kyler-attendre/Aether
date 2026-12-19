@@ -1,6 +1,6 @@
 'use strict';
 
-const { execFile } = require('node:child_process');
+const { execFile, execFileSync } = require('node:child_process');
 const { promisify } = require('node:util');
 const { setTimeout: delay } = require('node:timers/promises');
 const { discoverLiveDaemonHubs } = require('../local-api');
@@ -10,6 +10,16 @@ const { buildModelQuotaSnapshot } = require('../meter-core');
 const run = promisify(execFile);
 const APP_PATH = '/Applications/Antigravity.app';
 const APP_EXECUTABLE = APP_PATH + '/Contents/MacOS/Antigravity';
+
+// 与已安装的 Antigravity 使用同一版本标识；应用更新后自动跟随。
+function quotaUserAgent() {
+  let version = '2.42.0';
+  try {
+    version = execFileSync('/usr/bin/plutil', ['-extract', 'CFBundleShortVersionString', 'raw', APP_PATH + '/Contents/Info.plist'],
+      { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }).trim() || version;
+  } catch { }
+  return `antigravity/hub/${version} ${process.platform}/${process.arch === 'x64' ? 'amd64' : process.arch}`;
+}
 
 async function readProcesses() {
   const { stdout } = await run('/bin/ps', ['-axww', '-o', 'pid=,ppid=,comm='], {
@@ -46,13 +56,15 @@ async function getClientProcessId() {
 
 async function getHostUserStatus() {
   const host = await readProcesses();
+  let answered = false;
   for (const hub of getAppHubs(host)) {
     try {
       const status = await requestGetUserStatusDirect(hub.origin, hub.csrfToken);
       if (status.email) return { ...status, clientProcessId: host.clientProcessId };
+      answered = true;
     } catch { }
   }
-  return null;
+  return answered ? { email: '', loggedOut: true, clientProcessId: host.clientProcessId } : null;
 }
 
 async function getHostQuotaSnapshot(email, nowMs) {
@@ -135,4 +147,4 @@ function openOAuthBrowser(url) {
   return run('/usr/bin/open', [url], { timeout: 5000 });
 }
 
-module.exports = { getClientProcessId, getHostUserStatus, getHostQuotaSnapshot, checkHostBusy, restartClient, openOAuthBrowser };
+module.exports = { quotaUserAgent, getClientProcessId, getHostUserStatus, getHostQuotaSnapshot, checkHostBusy, restartClient, openOAuthBrowser };

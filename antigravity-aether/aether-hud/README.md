@@ -17,7 +17,7 @@ Antigravity Aether 由独立的 Node 服务、Web 面板和 Swift 悬浮窗组�
 
 ## 额度和切号
 
-当前账号优先通过 Antigravity 官方本地语言服务读取 Gemini 主池的 5 小时和 7 天额度。其他账号由 Google 验证各自的凭据归属，再通过 Cloud Code 获取配额。Google 仅返回一个配额桶时，面板和胶囊将其显示为「配额」，面板也显示返回的重置时间。账号行可显示已授权的 Argon 或 Carbon 额度。
+当前账号优先通过 Antigravity 官方本地语言服务读取 Gemini 主池的 5 小时和 7 天额度。其他账号由 Google 验证各自的凭据归属，再通过 Cloud Code 获取配额。Google 未返回计时窗口时视为更新失败，保留上次读数并变灰。面板只显示 Gemini 主池，不显示 Google 临时增减的其他额度池。
 
 额度快照存于 `~/Library/Application Support/AntigravityContextMeter/accounts_v1.json`。刷新失败或缺少已有窗口时，账号标注同步错误并保留上次快照。凭据归属错配时，面板会提示重新授权，并隐藏归属未经确认的旧读数。后台约每 15 秒检测当前账号和评估规则。自动切号开启时每分钟尝试同步当前账号额度，其余账号约每 5 分钟尝试同步。
 

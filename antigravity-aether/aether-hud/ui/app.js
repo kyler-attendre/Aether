@@ -8,7 +8,10 @@
   let draftCandidates = new Set();
   let ruleDraftDirty = false;
   let writeInFlight = false;
+  let refreshing = false; // 刷新多个账号可能较久，期间照常读取状态
   let stateInFlight = false;
+  let offline = false;
+  let shownResets = 0;
   let pendingDeleteId = null;
   let pendingDeleteTimer = null;
 
@@ -142,11 +145,19 @@
   }
 
 
-  function renderWindow(id, win, redrawRing = true) {
+  // 重置时间已过而新读数未到时，旧百分比已经失效，不再画出来。
+  const hasReset = (win) => Boolean(win?.resetAtMs && win.resetAtMs <= Date.now());
+  const currentPct = (win) => (hasReset(win) ? null : win?.remainingPercent);
+
+  // 读数过期的窗口数量；变化时整页重画，圆环不会停在已失效的百分比上
+  const countReset = (state) => state.accounts
+    .flatMap(account => [account.quota.primary, account.quota.secondary]).filter(hasReset).length;
+
+  function renderWindow(id, win, stale, redrawRing = true) {
     const root = $(id);
     const q = (name) => root.querySelector(`[data-${name}]`);
-    if (redrawRing) q("ring").innerHTML = ring(win?.remainingPercent, 84, 7, 22);
-    q("status").textContent = win ? statusOf(win.remainingPercent) : "";
+    if (redrawRing) q("ring").innerHTML = ring(currentPct(win), 84, 7, 22);
+    q("status").textContent = !win || hasReset(win) ? "" : stale ? "上次读数" : statusOf(win.remainingPercent);
     if (!win) {
       q("reset").textContent = "暂无数据";
       q("detail").textContent = "同步账号后显示";
@@ -154,42 +165,39 @@
       return;
     }
     const used = `已用 ${Math.round(win.usedPercent)}%`;
-    if (win.resetAtMs && win.resetAtMs <= Date.now()) {
-      q("reset").innerHTML = "已重置<small>，等待下次刷新</small>";
+    if (hasReset(win)) {
+      q("reset").innerHTML = "已重置<small>等待获取新额度</small>";
       q("detail").textContent = `上次读数 · ${used}`;
       q("pace").textContent = "";
       return;
     }
     q("reset").innerHTML = win.resetAtMs
-      ? `${formatDuration(secsUntil(win.resetAtMs))}<small>后重置</small>` : "重置时间未知";
+      ? `${formatDuration(secsUntil(win.resetAtMs))}<small>后重置</small>` : (win.usedPercent < 1 ? "尚未使用" : "重置时间未知");
     q("detail").textContent = win.resetAtMs ? `${used} · ${formatClock(win.resetAtMs, false)}` : used;
-    const prediction = pace(win);
+    const prediction = stale ? null : pace(win);
     q("pace").textContent = prediction?.text || "";
     q("pace").className = `window-pace${prediction?.warn ? " warn" : ""}`;
   }
 
-  function renderActiveQuota(quota, redrawRing = true) {
-    const single = quota?.single;
-    if (redrawRing) {
-      $("active-windows").classList.toggle("single", Boolean(single));
-      $("win-primary-name").textContent = single ? "配额" : "5 小时窗口";
-    }
-    renderWindow("win-primary", single || quota?.primary, redrawRing);
-    if (!single) renderWindow("win-secondary", quota?.secondary, redrawRing);
+  function renderActiveQuota(active, redrawRing = true) {
+    const stale = Boolean(active?.stale || offline);
+    $("active-windows").classList.toggle("stale", stale);
+    renderWindow("win-primary", active?.quota?.primary, stale, redrawRing);
+    renderWindow("win-secondary", active?.quota?.secondary, stale, redrawRing);
   }
 
-  function renderHeader({ active, lastSyncAtMs }) {
+  function renderHeader({ active, lastSyncAtMs, clientConfirmed }) {
     $("active-account").textContent = active?.email || "未检测到登录账号";
     $("active-plan").textContent = active?.planType || "";
     $("active-plan").classList.toggle("hidden", !active?.planType);
-    $("sync-time").textContent = lastSyncAtMs ? `${formatClock(lastSyncAtMs, true)} 更新` : "尚未同步";
+    $("sync-time").textContent = lastSyncAtMs ? `${formatClock(lastSyncAtMs, true)} 更新${!clientConfirmed ? "，客户端未运行" : active?.stale ? "，未能更新" : ""}` : "尚未同步";
   }
 
   function metricCell(name, win) {
-    const reset = win?.resetAtMs && win.resetAtMs <= Date.now() ? "已重置" : formatClock(win?.resetAtMs, true);
+    const reset = hasReset(win) ? "待刷新" : formatClock(win?.resetAtMs, true);
     return `
       <div class="metric">
-        ${ring(win?.remainingPercent, 36, 3.5, 11)}
+        ${ring(currentPct(win), 36, 3.5, 11)}
         <div class="metric-text">
           <div class="metric-name">${name}</div>
           <div class="metric-reset">${reset}</div>
@@ -208,21 +216,16 @@
       const email = escapeHtml(acc.email);
       const plan = acc.planType ? `<span class="plan-tag">${escapeHtml(acc.planType)}</span>` : "";
       const statuses = [
-        acc.isActive && '<span class="in-use">使用中</span>',
-        acc.quotaStatus && `<span class="err">${escapeHtml(acc.quotaStatus)}</span>`
+        acc.isActive && `<span class="in-use">${state.clientConfirmed ? "使用中" : "上次使用"}</span>`,
+        acc.quotaStatus && `<span class="err" title="${escapeHtml(acc.quotaError)}">${escapeHtml(acc.quotaStatus)}</span>`,
+        !acc.quotaStatus && (acc.stale || offline) && (state.clientConfirmed || !acc.isActive) && '<span class="err">未更新</span>'
       ].filter(Boolean).join("");
-      const extra = acc.quota.extraPools.flatMap(pool => {
-        const name = pool.key === "shared_gemini_argon" ? "Argon" : "Carbon";
-        return Object.entries(pool.windows).map(([key, win]) => metricCell(`${name} · ${key === "quota" ? "配额" : key}`, win));
-      });
-      const main = acc.quota.single
-        ? metricCell("配额", acc.quota.single)
-        : metricCell("5 小时", acc.quota.primary) + metricCell("7 天", acc.quota.secondary);
+      const main = metricCell("5 小时", acc.quota.primary) + metricCell("7 天", acc.quota.secondary);
       const controls = [];
       if (acc.canRefresh) {
         controls.push(`<button class="icon-btn" data-action="refresh" data-id="${id}" title="刷新此账号额度" aria-label="刷新此账号额度">${ICON.refresh}</button>`);
       }
-      if (!acc.isActive && acc.canSwitch) {
+      if ((!acc.isActive || !state.clientConfirmed) && acc.canSwitch) {
         const disabled = state.autoSwitchStatus.restartPending ? " disabled" : "";
         controls.push(`<button class="btn small ghost" data-action="switch" data-id="${id}" title="切换到此账号并重启 Antigravity"${disabled}>切换</button>`);
       }
@@ -232,7 +235,7 @@
           : `<button class="icon-btn danger" data-action="remove" data-id="${id}" title="移出列表" aria-label="移出列表">${ICON.trash}</button>`);
       }
       return `
-        <div class="account${acc.isActive ? " active" : ""}${acc.quota.single ? " single" : ""}">
+        <div class="account${acc.isActive ? " active" : ""}${acc.stale || offline ? " stale" : ""}">
           <div class="account-id">
             <div class="avatar" aria-hidden="true">${escapeHtml(acc.email.charAt(0).toUpperCase())}</div>
             <div class="account-text">
@@ -242,7 +245,6 @@
           </div>
           ${main}
           <div class="account-actions">${controls.join("")}</div>
-          ${extra.length ? `<div class="account-extra">${extra.join("")}</div>` : ""}
         </div>`;
     }).join("");
   }
@@ -259,7 +261,7 @@
     blocked_missing_pool: "当前账号缺少该窗口",
     blocked_missing_account: "等待检测当前账号",
     no_candidates: "请选择其他候选账号",
-    all_candidates_exhausted: "候选账号额度不足",
+    all_candidates_exhausted: "候选账号额度不足或未更新",
     error: "上次自动切换失败"
   };
 
@@ -286,7 +288,7 @@
   function renderRules(state) {
     const { autoSwitch: rule, autoSwitchStatus: status } = state;
     const enabled = $("rule-enabled").checked;
-    const available = state.accounts.filter(account => account.canRefresh);
+    const available = state.accounts.filter(account => account.canCandidate);
     const candidatesValid = [...draftCandidates].every(email => available.some(account => account.email === email));
     const valid = candidatesValid && (!enabled || draftCandidates.size > 0) &&
       $("rule-threshold").value !== "" && $("rule-threshold").checkValidity() &&
@@ -295,10 +297,12 @@
     document.querySelector(".rules").classList.toggle("off", !enabled);
     $("btn-save-rules").disabled = writeInFlight || !valid || (!ruleDraftDirty && !status.needsGeminiRule);
     $("btn-save-rules").className = ruleDraftDirty || status.needsGeminiRule ? "btn primary" : "btn ghost";
-    let label = status.restartPending ? "正在验证重启" : rule.enabled ? (ruleStatuses[status.state] || "监控中") : "未开启";
+    let label = status.restartPending ? "正在验证重启" : status.state === "error" ? "自动切换失败，已关闭"
+      : status.lastError ? "上次切换失败" : rule.enabled ? (ruleStatuses[status.state] || "监控中") : "未开启";
     if (status.needsGeminiRule) label = "请保存 Gemini 窗口以更新旧规则";
     if (ruleDraftDirty) label = candidatesValid ? "有未保存的修改" : "候选账号已变化，请重新选择";
     $("rule-status").textContent = label;
+    $("rule-status").title = status.lastError || "";
 
     const selected = new Set(draftCandidates);
     // 保留已消失的候选项供用户移除，避免保存时静默改掉草稿。
@@ -313,48 +317,70 @@
       : '<span class="muted">添加账号后可选择</span>';
   }
 
+  // 授权在浏览器里完成时面板多半已隐藏，结果保留到用户确认
+  let acknowledgedOAuth = null;
+  function renderOAuth(inProgress, message) {
+    if (inProgress) acknowledgedOAuth = null;
+    $("oauth-banner").classList.toggle("hidden", !inProgress && (!message || message === acknowledgedOAuth));
+    $("oauth-banner").querySelector(".spinner").classList.toggle("hidden", !inProgress);
+    $("oauth-banner-close").classList.toggle("hidden", inProgress);
+    $("oauth-banner-text").textContent = message || "";
+  }
+  $("oauth-banner-close").addEventListener("click", () => {
+    acknowledgedOAuth = $("oauth-banner-text").textContent;
+    $("oauth-banner").classList.add("hidden");
+    notifyHostHeight();
+  });
+
   function render(state) {
-    const oauthJustFinished = currentState?.oauth.inProgress && !state.oauth.inProgress;
     currentState = state;
     renderHeader(state);
-    renderActiveQuota(state.active?.quota);
+    renderActiveQuota(state.active);
+    shownResets = countReset(state);
     renderAccounts(state);
     if (!ruleDraftDirty) hydrateRules(state);
     renderRules(state);
-    $("oauth-banner").classList.toggle("hidden", !state.oauth.inProgress);
-    $("oauth-banner-text").textContent = state.oauth.message || "";
+    renderOAuth(state.oauth.inProgress, state.oauth.message);
     $("btn-add-oauth").disabled = state.oauth.inProgress;
-    if (oauthJustFinished) showToast(state.oauth.message);
     notifyHostHeight();
   }
 
-  async function api(path, body) {
-    const options = body === undefined ? {} : {
+  async function api(path, body, timeoutMs) {
+    const options = body === undefined ? { signal: AbortSignal.timeout(timeoutMs) } : {
       method: "POST",
       headers: { "X-Aether": "1", "Content-Type": "application/json" },
       body: JSON.stringify(body)
     };
     const response = await fetch(path, options);
     const result = await response.json();
-    if (!response.ok) throw new Error(result.error || result.message || `HTTP ${response.status}`);
+    if (!response.ok) throw Object.assign(new Error(result.error || result.message || `HTTP ${response.status}`),
+      { fromService: true, state: result.state });
     return result;
   }
 
   let stateTimer;
   function scheduleState() {
     clearTimeout(stateTimer);
-    stateTimer = setTimeout(loadState, currentState?.oauth.inProgress ? 1800 : 15000);
+    stateTimer = setTimeout(loadState, currentState?.oauth.inProgress || refreshing ? 1800 : 15000);
   }
 
   async function loadState() {
-    if (stateInFlight || writeInFlight) return;
+    if (stateInFlight || (writeInFlight && !refreshing)) return;
     const oldState = currentState;
     stateInFlight = true;
     try {
-      const state = await api("/api/state");
-      if (!writeInFlight && currentState === oldState) render(state);
-    } catch {
-      if (!currentState) $("active-account").textContent = "本地服务未响应";
+      const state = await api("/api/state", undefined, 10000);
+      offline = false;
+      if ((!writeInFlight || refreshing) && currentState === oldState) render(state);
+    } catch (error) {
+      const message = error.fromService ? error.message : "本地服务未响应";
+      if (!currentState) $("active-account").textContent = message;
+      else {
+        offline = true;
+        $("sync-time").textContent = message;
+        renderActiveQuota(currentState.active);
+        renderAccounts(currentState);
+      }
     } finally {
       stateInFlight = false;
       scheduleState();
@@ -364,6 +390,8 @@
   async function write(path, body, { button, fallback, saveRule } = {}) {
     if (writeInFlight) return;
     writeInFlight = true;
+    refreshing = path === "/api/refresh";
+    if (refreshing) scheduleState();
     if (button) button.disabled = true;
     if (saveRule) {
       ruleInputs.forEach(id => { $(id).disabled = true; });
@@ -371,13 +399,16 @@
     }
     try {
       const result = await api(path, body);
+      offline = false;
       if (saveRule) ruleDraftDirty = false;
       render(result.state);
       showToast(result.message || fallback);
     } catch (error) {
+      if (error.state) render(error.state);
       showToast(error.message, true);
     } finally {
       writeInFlight = false;
+      refreshing = false;
       if (button?.isConnected) button.disabled = false;
       if (saveRule) {
         ruleInputs.forEach(id => { $(id).disabled = false; });
@@ -439,7 +470,7 @@
     if (!chip || !currentState) return;
     const email = chip.dataset.cand;
     if (draftCandidates.has(email)) {
-      if (draftCandidates.size === 1 && currentState.accounts.some(account => account.email === email && account.canRefresh)) {
+      if (draftCandidates.size === 1 && currentState.accounts.some(account => account.email === email && account.canCandidate)) {
         showToast("至少保留一个候选账号", true);
         return;
       }
@@ -460,6 +491,7 @@
   loadState();
   setInterval(() => {
     if (!currentState) return;
-    renderActiveQuota(currentState.active?.quota, false);
+    if (countReset(currentState) !== shownResets) render(currentState);
+    else renderActiveQuota(currentState.active, false);
   }, 1000);
 })();

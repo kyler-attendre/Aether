@@ -18,7 +18,7 @@ const CODEX_CLI_PATH =
   "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
 const CODEX_APP_PATH = "/Applications/ChatGPT.app";
 
-const DATA_DIR = path.join(os.homedir(), "Library", "Application Support", "CodexAether");
+const DATA_DIR = process.env.CODEX_AETHER_DATA_DIR || path.join(os.homedir(), "Library", "Application Support", "CodexAether");
 const ACCOUNTS_PATH = path.join(DATA_DIR, "accounts.json");
 const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 const UI_DIR = path.join(__dirname, "ui");
@@ -26,6 +26,9 @@ const UI_DIR = path.join(__dirname, "ui");
 const OPENAI_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const OPENAI_TOKEN_URL = "https://auth.openai.com/oauth/token";
 const WHAM_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
+const REQUEST_TIMEOUT_MS = 15000;
+const STALE_MS = 15 * 60 * 1000;
+const MAX_DECISION_AGE_MS = 5 * 60 * 1000;
 
 const DEFAULT_CONFIG = {
   autoSwitch: {
@@ -48,6 +51,7 @@ let state = {
   oauthLoginInProgress: false,
   oauthLoginStatus: "",
   lastError: null,
+  autoSwitchError: null,
 };
 
 function ensureDir(dir) {
@@ -132,13 +136,26 @@ function extractAuthIdentity(authObj) {
   };
 }
 
+// 已有文件读不出来时先改名保留，避免随后的保存把里面的登录信息抹掉
+function readStoreFile(filePath, isValid) {
+  if (!fs.existsSync(filePath)) return null;
+  const data = readJsonSafe(filePath);
+  if (data && typeof data === "object" && isValid(data)) return data;
+  const kept = `${filePath}.unreadable-${Date.now()}`;
+  fs.renameSync(filePath, kept);
+  console.error(`[CodexAether] 无法读取 ${path.basename(filePath)}，原文件已保留为 ${path.basename(kept)}`);
+  return null;
+}
+
 function loadStore() {
   ensureDir(DATA_DIR);
-  const accData = readJsonSafe(ACCOUNTS_PATH);
-  if (accData && Array.isArray(accData.accounts)) {
+  const accData = readStoreFile(ACCOUNTS_PATH, (data) => Array.isArray(data.accounts));
+  if (accData) {
     state.accounts = accData.accounts;
+    // 旧版本把只有 7 天窗口的读数存成了 5 小时
+    for (const { quota } of state.accounts) if (quota) Object.assign(quota, placeWindows([quota.primary, quota.secondary]));
   }
-  const cfgData = readJsonSafe(CONFIG_PATH);
+  const cfgData = readStoreFile(CONFIG_PATH, () => true);
   if (cfgData && typeof cfgData === "object") {
     state.config = {
       ...DEFAULT_CONFIG,
@@ -175,9 +192,12 @@ function upsertAccountFromAuth(authObj, options = {}) {
     existing.email = meta.email || existing.email;
     existing.accountId = meta.accountId || existing.accountId;
     existing.userId = meta.userId || existing.userId;
-    if (meta.planType && meta.planType !== "unknown") {
+    // 登录令牌里的套餐可能是旧的，额度接口返回过实时套餐后以它为准
+    if (meta.planType && meta.planType !== "unknown" && !existing.quota?.planType) {
       existing.planType = meta.planType;
     }
+    if (existing.auth?.tokens?.refresh_token !== authObj.tokens.refresh_token ||
+        existing.auth?.tokens?.access_token !== authObj.tokens.access_token) existing.authInvalid = false;
     existing.auth = authObj;
     const changed = before !== JSON.stringify([existing.email, existing.accountId, existing.userId, existing.planType, existing.auth]);
     const activeChanged = Boolean(options.markActive) && state.activeAccountId !== existing.id;
@@ -216,18 +236,32 @@ function upsertAccountFromAuth(authObj, options = {}) {
 function syncActiveFromCodexAuth() {
   const authObj = readJsonSafe(CODEX_AUTH_PATH);
   if (!authObj || !authObj.tokens || !authObj.tokens.access_token) {
+    // 已退出登录或改用 API Key；文件存在但读不出来多半是正在写入，保持原状
+    if (authObj || !fs.existsSync(CODEX_AUTH_PATH)) state.activeAccountId = null;
     return null;
   }
   return upsertAccountFromAuth(authObj, { markActive: true });
 }
 
 function isActiveOnDisk(account) {
-  if (!account) return false;
-  const diskMeta = extractAuthIdentity(readJsonSafe(CODEX_AUTH_PATH));
-  return Boolean(diskMeta && diskMeta.id === account.id);
+  if (fs.existsSync(CODEX_AUTH_PATH) && !readJsonSafe(CODEX_AUTH_PATH)) {
+    // 分不清谁是当前账号时绝不轮换令牌，否则可能把正在使用的登录作废
+    throw new Error("Codex 正在更新登录信息，稍后重试");
+  }
+  return Boolean(account && syncActiveFromCodexAuth()?.id === account.id);
 }
 
-async function refreshAccountToken(account) {
+// refresh_token 只能用一次：同一账号的并发刷新必须合并，否则第二次会让登录失效
+const tokenRefreshes = new Map();
+function refreshAccountToken(account) {
+  const running = tokenRefreshes.get(account.id);
+  if (running) return running;
+  const job = refreshAccountTokenInner(account).finally(() => tokenRefreshes.delete(account.id));
+  tokenRefreshes.set(account.id, job);
+  return job;
+}
+
+async function refreshAccountTokenInner(account) {
   if (isActiveOnDisk(account)) {
     // 当前正在 Codex 中使用的账号：只从 ~/.codex/auth.json 读取最新令牌，绝不自行刷新（避免令牌轮换冲突把 Codex 踢下线）
     const diskAuth = readJsonSafe(CODEX_AUTH_PATH);
@@ -239,7 +273,8 @@ async function refreshAccountToken(account) {
     }
     throw new Error("当前账号的令牌由 Codex 管理，等待 Codex 刷新登录");
   }
-  const refreshToken = account?.auth?.tokens?.refresh_token;
+  const auth = account.auth;
+  const refreshToken = auth?.tokens?.refresh_token;
   if (!refreshToken) {
     throw new Error("缺少 refresh_token，需重新登录");
   }
@@ -256,12 +291,19 @@ async function refreshAccountToken(account) {
       Accept: "application/json",
     },
     body: body.toString(),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
+  // 等待期间用户重新登录过此账号：旧令牌的结果作废
+  if (account.auth !== auth) return account.auth.tokens.access_token;
   if (!res.ok) {
-    const txt = await res.text().catch(() => "");
-    throw new Error(`Token 刷新失败 (${res.status}): ${txt.slice(0, 120)}`);
+    if ([400, 401, 403].includes(res.status)) {
+      account.authInvalid = true;
+      throw new Error("登录已失效，请重新添加此账号");
+    }
+    throw new Error(`令牌刷新失败（HTTP ${res.status}）`);
   }
   const data = await res.json();
+  if (account.auth !== auth) return account.auth.tokens.access_token;
   if (!data.access_token) {
     throw new Error("Token 刷新返回异常");
   }
@@ -269,6 +311,7 @@ async function refreshAccountToken(account) {
   if (data.refresh_token) account.auth.tokens.refresh_token = data.refresh_token;
   if (data.id_token) account.auth.tokens.id_token = data.id_token;
   account.auth.last_refresh = new Date().toISOString();
+  account.authInvalid = false;
   account.updatedAt = Date.now();
   saveAccounts();
   return account.auth.tokens.access_token;
@@ -291,10 +334,18 @@ function parseWindow(win) {
   };
 }
 
+// 按窗口时长归位：部分套餐只返回 7 天窗口，且放在 primary 里
+function placeWindows(windows) {
+  const isLong = (w, i) => (w.limitWindowSeconds ? w.limitWindowSeconds > 86400 : i === 1);
+  return {
+    primary: windows.find((w, i) => w && !isLong(w, i)) || null,
+    secondary: windows.find((w, i) => w && isLong(w, i)) || null,
+  };
+}
+
 function parseUsagePayload(data) {
   const rl = data.rate_limit || {};
-  const primary = parseWindow(rl.primary_window);
-  const secondary = parseWindow(rl.secondary_window);
+  const { primary, secondary } = placeWindows([parseWindow(rl.primary_window), parseWindow(rl.secondary_window)]);
   const codeReview = data.code_review_rate_limit
     ? parseWindow(data.code_review_rate_limit.primary_window || data.code_review_rate_limit)
     : null;
@@ -329,7 +380,16 @@ function parseUsagePayload(data) {
   };
 }
 
-async function fetchAccountQuota(account) {
+const quotaFetches = new Map();
+function fetchAccountQuota(account) {
+  const running = quotaFetches.get(account.id);
+  if (running) return running;
+  const job = fetchAccountQuotaInner(account).finally(() => quotaFetches.delete(account.id));
+  quotaFetches.set(account.id, job);
+  return job;
+}
+
+async function fetchAccountQuotaInner(account) {
   if (!account?.auth?.tokens?.access_token) {
     account.lastQuotaError = "缺少访问令牌";
     return null;
@@ -344,7 +404,7 @@ async function fetchAccountQuota(account) {
     if (account.accountId || account.auth.tokens.account_id) {
       headers["ChatGPT-Account-Id"] = account.accountId || account.auth.tokens.account_id;
     }
-    return fetch(WHAM_USAGE_URL, { headers });
+    return fetch(WHAM_USAGE_URL, { headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   };
 
   try {
@@ -355,31 +415,42 @@ async function fetchAccountQuota(account) {
       await refreshAccountToken(account);
     }
 
-    let res = await doRequest(account.auth.tokens.access_token);
+    let sent = account.auth.tokens.access_token;
+    let res = await doRequest(sent);
+    if (res.status === 401 && account.auth.tokens.access_token !== sent) {
+      // 请求途中 Codex 已换发新令牌，旧令牌被拒不代表登录失效
+      sent = account.auth.tokens.access_token;
+      res = await doRequest(sent);
+    }
     if (res.status === 401 && account.auth.tokens.refresh_token) {
-      const before = account.auth.tokens.access_token;
       const freshToken = await refreshAccountToken(account);
-      if (freshToken === before) {
+      if (freshToken === sent) {
+        account.authInvalid = true;
         throw new Error("令牌已过期，等待 Codex 刷新登录（打开一次 Codex 即可）");
       }
       res = await doRequest(freshToken);
     }
 
     if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`HTTP ${res.status}${text ? `: ${text.slice(0, 80)}` : ""}`);
+      if (res.status === 401) account.authInvalid = true;
+      account.forbidden = res.status === 403;
+      throw new Error(res.status === 401 ? "登录已失效，请重新添加此账号" : `额度接口返回 HTTP ${res.status}`);
     }
 
     const data = await res.json();
     const parsed = parseUsagePayload(data);
+    if (!parsed.primary && !parsed.secondary) throw new Error("额度接口未返回可用窗口");
     account.quota = parsed;
     if (data.email) account.email = data.email;
     if (data.plan_type) account.planType = data.plan_type;
     account.lastQuotaError = null;
+    account.authInvalid = false;
+    account.forbidden = false;
     account.updatedAt = Date.now();
     return parsed;
   } catch (err) {
-    account.lastQuotaError = err.message || String(err);
+    account.lastQuotaError = err.name === "TimeoutError" ? "额度接口响应超时"
+      : err.message === "fetch failed" ? "网络连接失败" : err.message || String(err);
     return null;
   }
 }
@@ -392,18 +463,24 @@ function pollAllQuotas() {
 }
 
 async function pollAllQuotasInner() {
+  const result = { passed: 0, failed: 0 };
   state.isPolling = true;
   try {
     syncActiveFromCodexAuth();
-    await Promise.all(state.accounts.map((acc) => fetchAccountQuota(acc)));
+    const polled = [...state.accounts];
+    await Promise.all(polled.map((acc) => fetchAccountQuota(acc)));
     state.lastPollAt = Date.now();
     saveAccounts();
     await evaluateAutoSwitch();
+    result.failed = polled.filter((acc) => acc.lastQuotaError).length;
+    result.passed = polled.length - result.failed;
+    state.lastError = null;
   } catch (err) {
     state.lastError = err.message || String(err);
   } finally {
     state.isPolling = false;
   }
+  return result;
 }
 
 function getEffectiveMetricRemaining(account, metric) {
@@ -427,32 +504,55 @@ function isCodexRunning() {
   });
 }
 
-function restartCodexApp() {
+async function quitCodexApp() {
+  if (!(await isCodexRunning())) return false;
+  // 用 bundle id 定位，且只在运行时才发 quit（避免 AppleScript 为了发 quit 先把未运行的 App 拉起来）
+  const script = `if application id "${CODEX_BUNDLE_ID}" is running then tell application id "${CODEX_BUNDLE_ID}" to quit`;
+  await new Promise((r) => execFile("osascript", ["-e", script], { timeout: 15000 }, () => r()));
+  for (let i = 0; i < 50; i++) { // 最多等 15 秒
+    if (!(await isCodexRunning())) return true;
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  // 旧实例还没退出（例如弹出了“确认退出”）：此时 open 只会激活正在退出的旧窗口，最后 Codex 反而被关掉
+  throw new Error("Codex 未能在 15 秒内退出");
+}
+
+function openCodexApp() {
   return new Promise((resolve) => {
-    (async () => {
-      const wasRunning = await isCodexRunning();
-      if (wasRunning) {
-        // 用 bundle id 定位，且只在运行时才发 quit（避免 AppleScript 为了发 quit 先把未运行的 App 拉起来）
-        const script = `if application id "${CODEX_BUNDLE_ID}" is running then tell application id "${CODEX_BUNDLE_ID}" to quit`;
-        await new Promise((r) => execFile("osascript", ["-e", script], { timeout: 15000 }, () => r()));
-        let gone = false;
-        for (let i = 0; i < 50; i++) { // 最多等 15 秒
-          if (!(await isCodexRunning())) { gone = true; break; }
-          await new Promise((r) => setTimeout(r, 300));
-        }
-        if (!gone) {
-          // 旧实例还没退出（例如弹出了“确认退出”）：此时 open 只会激活正在退出的旧窗口，最后 Codex 反而被关掉
-          return resolve({ restarted: false, reason: "Codex 未能在 15 秒内退出，请手动重启 Codex 以加载新账号" });
-        }
-      }
-      execFile("open", ["-b", CODEX_BUNDLE_ID], (err) => {
-        resolve(err ? { restarted: false, reason: `重新打开 Codex 失败：${err.message}` } : { restarted: true });
-      });
-    })().catch((err) => resolve({ restarted: false, reason: err.message }));
+    execFile("open", ["-b", CODEX_BUNDLE_ID], (err) => {
+      resolve(err ? { restarted: false, reason: `重新打开 Codex 失败：${err.message}` } : { restarted: true });
+    });
   });
 }
 
-async function switchToAccount(targetId, { restart = true } = {}) {
+async function restartCodexApp() {
+  try {
+    await quitCodexApp();
+  } catch (err) {
+    return { restarted: false, reason: `${err.message}，请手动重启 Codex` };
+  }
+  return openCodexApp();
+}
+
+// 自动切号只认刚确认过的额度；旧读数可能早已重置
+function isQuotaTrusted(account) {
+  const q = account?.quota;
+  const reset = [q?.primary, q?.secondary].some((w) => w?.resetAtMs && w.resetAtMs <= Date.now());
+  return Boolean(q && !reset && !account.lastQuotaError && Date.now() - q.fetchedAt <= MAX_DECISION_AGE_MS);
+}
+
+let switchInProgress = false;
+async function switchToAccount(targetId, options) {
+  if (switchInProgress) throw new Error("正在切换账号，请稍候");
+  switchInProgress = true;
+  try {
+    return await switchToAccountInner(targetId, options);
+  } finally {
+    switchInProgress = false;
+  }
+}
+
+async function switchToAccountInner(targetId, { restart = true, confirm } = {}) {
   const target = state.accounts.find((a) => a.id === targetId);
   if (!target) {
     throw new Error("未找到目标账号");
@@ -461,77 +561,122 @@ async function switchToAccount(targetId, { restart = true } = {}) {
     throw new Error("目标账号缺少凭证，请重新登录");
   }
 
-  // Save current on-disk auth before overwriting so no fresh tokens are lost
-  syncActiveFromCodexAuth();
-
-  // Refresh target token before switching if stale
-  try {
-    const payload = decodeJwtPayload(target.auth.tokens.access_token);
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (payload && payload.exp && payload.exp - nowSec < 180 && target.auth.tokens.refresh_token) {
+  // 先实际查一次额度来验证登录：令牌可能未过期但已被吊销
+  await fetchAccountQuota(target);
+  saveAccounts(); // 验证失败也要落盘，否则重启后旧读数又会显示成当前额度
+  if (target.authInvalid) throw new Error("账号未切换：目标登录已失效，请重新添加此账号");
+  if (target.forbidden) throw new Error("账号未切换：目标账号被 OpenAI 拒绝访问（HTTP 403）");
+  // 快过期的登录先刷新；刷新不了就不切换，避免用失效登录替换掉能用的
+  const payload = decodeJwtPayload(target.auth.tokens.access_token);
+  if (payload?.exp && payload.exp - Date.now() / 1000 < 180) {
+    try {
       await refreshAccountToken(target);
+    } catch (err) {
+      throw new Error(`账号未切换：${err.message}`);
     }
-  } catch {
-    // proceed with stored tokens
   }
 
-  // Backup existing ~/.codex/auth.json
+  syncActiveFromCodexAuth(); // 用户可能刚退出登录或换了账号，以磁盘为准
+  if (confirm && !confirm()) throw new Error("切换条件已变化");
+  let wasClosed = false;
+  // 先退出再写凭证：运行中的 Codex 可能在退出前把旧账号的令牌写回 auth.json，覆盖这次切换
+  if (restart) {
+    try {
+      wasClosed = await quitCodexApp();
+    } catch (err) {
+      throw new Error(`${err.message}，账号未切换`);
+    }
+  }
   try {
+    // 额度查询可能正在轮换目标账号的令牌，等它完成，否则写入的是已作废的旧令牌
+    while (tokenRefreshes.has(target.id) || quotaFetches.has(target.id)) {
+      await (tokenRefreshes.get(target.id) || quotaFetches.get(target.id));
+    }
+    // 退出后再收录磁盘上的最新令牌，避免丢失旧账号刚刷新的登录
+    syncActiveFromCodexAuth();
+    // 等待退出期间情况可能已变：目标登录被判失效、规则被关闭或额度已重置
+    if (target.authInvalid) throw new Error("目标账号登录已失效，请重新添加");
+    if (target.forbidden) throw new Error("目标账号被 OpenAI 拒绝访问（HTTP 403）");
+    if (confirm && !confirm()) throw new Error("切换条件已变化");
     if (fs.existsSync(CODEX_AUTH_PATH)) {
       fs.copyFileSync(CODEX_AUTH_PATH, `${CODEX_AUTH_PATH}.aether.bak`);
     }
-  } catch {
-    // ignore backup failure
+    writeJsonAtomic(CODEX_AUTH_PATH, target.auth, 0o600);
+  } catch (err) {
+    if (wasClosed) await openCodexApp();
+    throw new Error(`账号未切换：${err.message}`);
   }
-
-  writeJsonAtomic(CODEX_AUTH_PATH, target.auth, 0o600);
   state.activeAccountId = target.id;
-  saveAccounts();
+  let saveNote = null;
+  state.config.autoSwitch.lastSwitchAt = Date.now(); // 手动切换同样开始冷却，避免马上又被自动切回
+  try {
+    saveAccounts();
+    saveConfig();
+  } catch (err) {
+    saveNote = `账号列表保存失败：${err.message}`; // 凭证已换好，仍要重新打开 Codex
+  }
 
   let restartInfo = { restarted: false };
   if (restart) {
-    restartInfo = await restartCodexApp();
+    restartInfo = await openCodexApp();
   }
   // Re-fetch quota asynchronously
   fetchAccountQuota(target).then(() => saveAccounts()).catch(() => {});
-  return { switchedTo: target.email, id: target.id, restarted: Boolean(restartInfo.restarted), restartNote: restartInfo.reason || null };
+  return { switchedTo: target.email, id: target.id, restarted: Boolean(restartInfo.restarted), restartNote: restartInfo.reason || saveNote };
 }
 
-async function evaluateAutoSwitch() {
+// 返回当前规则下可切换的账号，按余量从高到低；不需要切换时为空
+function findSwitchCandidates() {
   const rule = state.config.autoSwitch;
-  if (!rule || !rule.enabled) return;
-  if (state.accounts.length < 2) return;
+  if (!rule || !rule.enabled) return [];
 
   const active = state.accounts.find((a) => a.id === state.activeAccountId);
-  if (!active || !active.quota) return;
+  if (!isQuotaTrusted(active)) return [];
 
   const currentVal = getEffectiveMetricRemaining(active, rule.metric);
-  if (currentVal === null || currentVal > Number(rule.thresholdPercent ?? 10)) return;
-
-  const cooldownMs = Math.max(1, Number(rule.cooldownMinutes ?? 15)) * 60 * 1000;
-  if (rule.lastSwitchAt && Date.now() - rule.lastSwitchAt < cooldownMs) return;
+  if (currentVal === null || currentVal > Number(rule.thresholdPercent ?? 10)) return [];
 
   const candidates = state.accounts.filter((a) => {
     if (a.id === active.id) return false;
     if (Array.isArray(rule.candidateIds) && rule.candidateIds.length > 0 && !rule.candidateIds.includes(a.id)) {
       return false;
     }
+    // 任一窗口用完的账号切过去也不能用，不能只看规则监控的那个窗口
+    if (!isQuotaTrusted(a) || !(getEffectiveMetricRemaining(a, "any") > 0)) return false;
     const rem = getEffectiveMetricRemaining(a, rule.metric);
     return rem !== null && rem > Number(rule.thresholdPercent ?? 10);
   });
-
-  if (candidates.length === 0) return;
 
   candidates.sort((a, b) => {
     const ra = getEffectiveMetricRemaining(a, rule.metric) ?? -1;
     const rb = getEffectiveMetricRemaining(b, rule.metric) ?? -1;
     return rb - ra;
   });
+  return candidates;
+}
 
-  const best = candidates[0];
-  rule.lastSwitchAt = Date.now();
+async function evaluateAutoSwitch() {
+  const best = findSwitchCandidates()[0];
+  if (!best) return;
+  const previousAttemptAt = state.config.autoSwitch.lastAttemptAt || 0;
+  const cooledDown = () => {
+    const rule = state.config.autoSwitch;
+    const cooldownMs = Math.max(1, Number(rule.cooldownMinutes ?? 15)) * 60 * 1000;
+    return Date.now() - Math.max(rule.lastSwitchAt || 0, previousAttemptAt) >= cooldownMs;
+  };
+  if (!cooledDown()) return;
+
+  state.config.autoSwitch.lastAttemptAt = Date.now(); // 失败也要冷却，避免反复要求 Codex 退出；重启后仍有效
   saveConfig();
-  await switchToAccount(best.id, { restart: true });
+  try {
+    const result = await switchToAccount(best.id, {
+      restart: true,
+      confirm: () => cooledDown() && findSwitchCandidates().includes(best),
+    });
+    state.autoSwitchError = result.restartNote;
+  } catch (err) {
+    state.autoSwitchError = err.message;
+  }
 }
 
 function startOAuthAddAccount() {
@@ -578,9 +723,15 @@ function startOAuthAddAccount() {
       const newAuthPath = path.join(tmpHome, "auth.json");
       if (fs.existsSync(newAuthPath)) {
         const authObj = readJsonSafe(newAuthPath);
-        const rec = upsertAccountFromAuth(authObj, { markActive: false });
-        if (rec) {
+        const active = syncActiveFromCodexAuth();
+        const isActive = active && extractAuthIdentity(authObj)?.id === active.id;
+        const rec = isActive ? null : upsertAccountFromAuth(authObj, { markActive: false });
+        if (isActive) {
+          // 当前账号始终以 Codex 自己的登录为准，存下来也会被覆盖
+          state.oauthLoginStatus = `${active.email} 正在使用中，如需重新登录请在 Codex 里操作`;
+        } else if (rec) {
           state.oauthLoginStatus = `已添加 ${rec.email}，正在拉取额度…`;
+          await quotaFetches.get(rec.id); // 先让旧登录的查询结束，再用新登录查一次
           await fetchAccountQuota(rec);
           saveAccounts();
           state.oauthLoginStatus = `已成功添加 ${rec.email}`;
@@ -607,16 +758,23 @@ function sanitizeAccountForClient(acc) {
   return {
     id: acc.id,
     email: acc.email,
-    planType: acc.planType || acc.quota?.planType || "plus",
+    planType: acc.quota?.planType || acc.planType || null,
     isActive: acc.id === state.activeAccountId,
     quota: acc.quota || null,
     lastQuotaError: acc.lastQuotaError || null,
+    stale: Boolean(acc.quota) && (Boolean(acc.lastQuotaError) || Date.now() - acc.quota.fetchedAt > STALE_MS),
     updatedAt: acc.updatedAt || 0,
   };
 }
 
 function getClientState() {
   const accounts = state.accounts.map(sanitizeAccountForClient);
+  // 同一邮箱可以属于多个工作区，附上工作区标识才分得清
+  for (const acc of accounts) {
+    const same = state.accounts.filter((a) => a.email === acc.email);
+    const { accountId } = state.accounts.find((a) => a.id === acc.id);
+    if (same.length > 1 && accountId) acc.label = `${acc.email} · ${accountId.slice(-4)}`;
+  }
   // Active account first
   accounts.sort((a, b) => (a.isActive === b.isActive ? a.email.localeCompare(b.email) : a.isActive ? -1 : 1));
   const active = accounts.find((a) => a.isActive) || null;
@@ -630,6 +788,7 @@ function getClientState() {
     oauthLoginInProgress: state.oauthLoginInProgress,
     oauthLoginStatus: state.oauthLoginStatus,
     lastError: state.lastError,
+    autoSwitchError: state.autoSwitchError,
   };
 }
 
@@ -725,14 +884,21 @@ const server = http.createServer(async (req, res) => {
       const body = await readRequestBody(req);
       if (body.accountId) {
         const acc = state.accounts.find((a) => a.id === body.accountId);
-        if (acc) {
-          await fetchAccountQuota(acc);
-          saveAccounts();
-        }
-      } else {
-        await pollAllQuotas();
+        if (!acc) return sendJson(res, 404, { ok: false, error: "账号不存在" });
+        await fetchAccountQuota(acc);
+        saveAccounts();
+        return sendJson(res, 200, {
+          ok: !acc.lastQuotaError,
+          message: acc.lastQuotaError ? `更新失败：${acc.lastQuotaError}` : "额度已更新",
+          state: getClientState(),
+        });
       }
-      return sendJson(res, 200, { ok: true, state: getClientState() });
+      const { passed, failed } = await pollAllQuotas();
+      return sendJson(res, 200, {
+        ok: failed === 0,
+        message: failed ? `${passed} 个账号已更新，${failed} 个失败` : `${passed} 个账号已更新`,
+        state: getClientState(),
+      });
     }
     if (req.method === "POST" && p === "/api/accounts/capture") {
       const rec = syncActiveFromCodexAuth();
@@ -756,12 +922,16 @@ const server = http.createServer(async (req, res) => {
       const body = await readRequestBody(req);
       const idx = state.accounts.findIndex((a) => a.id === body.accountId);
       if (idx === -1) return sendJson(res, 404, { ok: false, error: "账号不存在" });
+      if (switchInProgress) return sendJson(res, 409, { ok: false, error: "正在切换账号，请稍候" });
       if (state.accounts[idx].id === state.activeAccountId) {
         return sendJson(res, 400, { ok: false, error: "正在使用的账号无法移除（会立刻从 Codex 登录状态重新同步回来），请先切换到其他账号" });
       }
       state.accounts.splice(idx, 1);
-      if (state.config.autoSwitch.candidateIds) {
-        state.config.autoSwitch.candidateIds = state.config.autoSwitch.candidateIds.filter((id) => id !== body.accountId);
+      const rule = state.config.autoSwitch;
+      if (rule.candidateIds?.includes(body.accountId)) {
+        rule.candidateIds = rule.candidateIds.filter((id) => id !== body.accountId);
+        // 空列表代表“全部账号”；移除唯一候选时关闭规则，不能把用户排除过的账号放进来
+        if (!rule.candidateIds.length) rule.enabled = false;
       }
       saveAccounts();
       saveConfig();
@@ -780,6 +950,7 @@ const server = http.createServer(async (req, res) => {
         candidateIds: Array.isArray(body.candidateIds) ? body.candidateIds.filter((id) => typeof id === "string" && knownIds.has(id)) : [],
       };
       saveConfig();
+      state.autoSwitchError = null;
       return sendJson(res, 200, { ok: true, state: getClientState() });
     }
     if (req.method === "POST" && p === "/api/restart-codex") {
@@ -803,9 +974,11 @@ function watchCodexAuth() {
       if (filename === "auth.json") {
         clearTimeout(debounce);
         debounce = setTimeout(() => {
-          const rec = syncActiveFromCodexAuth();
-          if (rec) {
-            fetchAccountQuota(rec).then(() => saveAccounts()).catch(() => {});
+          try {
+            const rec = syncActiveFromCodexAuth();
+            if (rec) fetchAccountQuota(rec).then(() => saveAccounts()).catch(() => {});
+          } catch (err) {
+            state.lastError = err.message; // 定时器里未捕获的异常会让守护进程退出
           }
         }, 600);
       }
@@ -815,14 +988,26 @@ function watchCodexAuth() {
   }
 }
 
-loadStore();
-syncActiveFromCodexAuth();
-watchCodexAuth();
+if (require.main === module) {
+  // 退出前等切号写完凭证并重新打开 Codex，也等已换发的令牌落盘
+  for (const signal of ["SIGTERM", "SIGINT"]) {
+    process.once(signal, async () => {
+      server.close();
+      while (switchInProgress || tokenRefreshes.size) await new Promise((r) => setTimeout(r, 100));
+      process.exit(0);
+    });
+  }
+  loadStore();
+  syncActiveFromCodexAuth();
+  watchCodexAuth();
 
-server.listen(PORT, HOST, () => {
-  console.log(`[CodexAether] Daemon listening on http://${HOST}:${PORT}`);
-  pollAllQuotas();
-  setInterval(() => {
+  server.listen(PORT, HOST, () => {
+    console.log(`[CodexAether] Daemon listening on http://${HOST}:${PORT}`);
     pollAllQuotas();
-  }, Math.max(30, Number(state.config.pollIntervalSec || 120)) * 1000);
-});
+    setInterval(() => {
+      pollAllQuotas();
+    }, Math.max(30, Number(state.config.pollIntervalSec || 120)) * 1000);
+  });
+}
+
+module.exports = { state, loadStore, syncActiveFromCodexAuth, switchToAccount, parseUsagePayload, fetchAccountQuota, evaluateAutoSwitch, getClientState };

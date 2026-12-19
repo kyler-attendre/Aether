@@ -23,11 +23,16 @@ const ACTIONS = new Map([
   ['/api/rules', 'update_auto_switch']
 ]);
 const MAIN_POOL = 'shared_gemini_main';
-const EXTRA_POOLS = ['shared_gemini_argon', 'shared_gemini_carbon'];
-const WINDOW_SECONDS = { '5h': 5 * 3600, '7d': 7 * 86400, quota: null };
+const PLAN_NAMES = { 'g1-pro-tier': 'Google AI Pro', 'g1-ultra-tier': 'Google AI Ultra', 'free-tier': '免费版' };
+const WINDOW_SECONDS = { '5h': 5 * 3600, '7d': 7 * 86400 };
 const TICK_MS = 15_000;
 const ACTIVE_REFRESH_MS = 60_000;
 const ACCOUNT_REFRESH_MS = 300_000;
+const AUTH_RETRY_MS = 1_800_000;
+const RESET_RETRY_MS = 30_000;
+const STALE_MS = 900_000;
+const RECENT_FAILURE_MS = 600_000;
+const FLOAT_EPS = 1e-6; // 0.14 * 100 = 14.000000000000002
 const MAX_ACTIVE_AGE_MS = 120_000;
 
 function poolWindows(snapshot, poolKey) {
@@ -38,8 +43,7 @@ function poolWindows(snapshot, poolKey) {
     : [pool.primaryBucket || pool];
   const windows = {};
   for (const windowKey of Object.keys(WINDOW_SECONDS)) {
-    const bucket = buckets.find(item => windowKey === 'quota' ? item?.windowKey === 'quota' :
-      item?.windowShort === windowKey || item?.windowKey === windowKey ||
+    const bucket = buckets.find(item => item?.windowShort === windowKey || item?.windowKey === windowKey ||
       (windowKey === '7d' && item?.windowKey === 'weekly'));
     const fraction = bucket?.remainingFraction;
     if ((typeof fraction !== 'number' && (typeof fraction !== 'string' || !fraction.trim())) ||
@@ -54,51 +58,46 @@ function poolWindows(snapshot, poolKey) {
       limitWindowSeconds: WINDOW_SECONDS[windowKey]
     };
   }
-  if (windows['5h'] || windows['7d']) delete windows.quota;
   return Object.keys(windows).length ? windows : null;
 }
 
-function validateGeminiQuota(snapshot, previous, { isActive }) {
-  const main = poolWindows(snapshot, MAIN_POOL);
-  if (!main || (isActive && !(main['5h'] && main['7d']))) {
-    throw new Error(isActive ? '当前账号的 Gemini 5h / 7d 额度不完整' : 'Google 未返回可用的 Gemini 主池额度');
-  }
-  for (const poolKey of [MAIN_POOL, ...EXTRA_POOLS]) {
-    const before = poolWindows(previous, poolKey);
-    if (!before) continue;
-    const after = poolWindows(snapshot, poolKey);
-    if (!after || Object.entries(before).some(([key, window]) => {
-      const replacement = after[key];
-      if (!replacement) return key !== 'quota';
-      return window.resetAtMs && !replacement.resetAtMs;
-    })) {
-      // 非当前账号走 CloudCode，只拿得到单一 quota 桶；保留上次更完整的快照，不算失败。
-      if (!isActive) return 'keep_previous';
-      throw new Error('本次刷新缺少已有的 Gemini 额度窗口或重置时间');
-    }
-  }
+// 只要求面板监控的 Gemini 主池带有计时窗口。Google 会临时增减其他池，也会在窗口未使用时
+// 省略重置时间，这些都不是异常：据此拒绝新数据会让面板永久停在旧读数。
+function validateGeminiQuota(snapshot) {
+  if (!poolWindows(snapshot, MAIN_POOL)) throw new Error('Google 未返回 Gemini 的 5h / 7d 额度');
+}
+
+// 自动切号只考虑两个窗口都已确认且都有余量的账号，否则切过去也可能不能用。
+function isUsable(snapshot) {
+  const windows = poolWindows(snapshot, MAIN_POOL);
+  return Object.keys(WINDOW_SECONDS).every(key => {
+    const item = windows?.[key];
+    return item && item.remainingPercent > 0 && !(item.resetAtMs && item.resetAtMs <= Date.now());
+  });
+}
+
+function planLabel(account) {
+  const tiers = [account.quotaSnapshot?.planTierName, account.tierName, account.tierId].filter(Boolean);
+  return tiers.map(tier => PLAN_NAMES[tier] || tier).find(name => !/-tier$/.test(name)) || tiers[0] || null;
 }
 
 function accountView(account) {
-  const snapshot = account.quotaSnapshotUnverified ? null : account.quotaSnapshot;
-  const windows = poolWindows(snapshot, MAIN_POOL);
-  const extraPools = EXTRA_POOLS.flatMap(key => {
-    const extraWindows = poolWindows(snapshot, key);
-    return extraWindows ? [{ key, windows: extraWindows }] : [];
-  });
+  const windows = poolWindows(account.quotaSnapshotUnverified ? null : account.quotaSnapshot, MAIN_POOL);
   return {
     id: account.accountScopeKey,
     email: account.email,
-    planType: account.tierName || account.quotaSnapshot?.planTierName || account.tierId || null,
+    planType: planLabel(account),
     isActive: account.isActive,
     canRefresh: account.isActive || account.hasRefreshToken,
     canSwitch: account.hasRefreshToken && !account.authInvalid,
+    canCandidate: account.hasRefreshToken,
     quotaStatus: account.authInvalid ? '需要重新授权' : (account.lastQuotaError ? '额度同步失败' : null),
+    quotaError: account.authError || account.lastQuotaError || null,
+    stale: Boolean(windows) && (Boolean(account.lastQuotaError) ||
+      Date.now() - (account.lastQuotaUpdatedAtMs || 0) > STALE_MS),
     quota: {
       primary: windows?.['5h'] ?? null,
-      secondary: windows?.['7d'] ?? null,
-      single: windows?.quota ?? null,
-      extraPools
+      secondary: windows?.['7d'] ?? null
     },
     lastQuotaUpdatedAtMs: account.lastQuotaUpdatedAtMs
   };
@@ -156,6 +155,7 @@ function createHudAccountsManager({ client = host, ...options } = {}) {
     ...options,
     getHostUserStatus: client.getHostUserStatus,
     getHostQuotaSnapshot: client.getHostQuotaSnapshot,
+    quotaUserAgent: client.quotaUserAgent,
     verifyQuotaIdentity: true,
     validateQuotaSnapshot: validateGeminiQuota,
     getClientProcessId: client.getClientProcessId,
@@ -172,14 +172,22 @@ function createHudService({ readOnly = false, manager, client = host, port = POR
   const restartOptions = { requiresClientRestart: true, restartClient: client.restartClient };
   const lastRefreshAttempt = new Map();
   let pendingOperation = null;
+  let pendingTick = null;
+  let unconfirmedTicks = 2; // 客户端连续多少轮没有报告登录身份；启动时视为尚未确认
+  const isClientConfirmed = () => unconfirmedTicks < 2;
   let oauth = { inProgress: false, message: null };
   let timer;
+  let startTimer;
 
   function getState() {
     const overview = mgr.getOverviewState();
-    const accounts = overview.accounts.map(accountView);
-    const activeEmail = overview.activeAccountEmail;
     const status = overview.autoSwitchStatus;
+    const restartPending = Boolean(status.lastResult?.restartPending);
+    const accounts = overview.accounts.map(accountView);
+    // 客户端关闭或正在重启时，无法确认它现在用的还是这个账号，读数不能当成当前额度
+    const clientConfirmed = isClientConfirmed();
+    for (const account of accounts) if (account.isActive && (restartPending || !clientConfirmed)) account.stale = true;
+    const activeEmail = overview.activeAccountEmail;
     const rule = overview.autoSwitch;
     const needsGeminiRule = rule.poolKey !== MAIN_POOL || status.needsRuleMigration;
     return {
@@ -188,7 +196,8 @@ function createHudService({ readOnly = false, manager, client = host, port = POR
         id: null, email: activeEmail, isActive: true, quota: null
       } : null),
       accounts,
-      lastSyncAtMs: Math.max(0, ...accounts.map(account => account.lastQuotaUpdatedAtMs || 0)) || null,
+      clientConfirmed,
+      lastSyncAtMs: accounts.find(account => account.isActive)?.lastQuotaUpdatedAtMs || null,
       autoSwitch: {
         enabled: rule.enabled,
         metricMode: rule.metricMode,
@@ -204,8 +213,10 @@ function createHudService({ readOnly = false, manager, client = host, port = POR
       autoSwitchStatus: {
         state: status.state,
         blockedReason: status.blockedReason,
+        lastError: status.state === 'error' || (status.lastResult?.ok === false &&
+          Date.now() - status.lastResult.atMs < RECENT_FAILURE_MS) ? status.lastError || null : null,
         lastSwitchAtMs: status.lastSwitchAtMs,
-        restartPending: Boolean(status.lastResult?.restartPending),
+        restartPending,
         needsGeminiRule
       },
       oauth
@@ -214,8 +225,18 @@ function createHudService({ readOnly = false, manager, client = host, port = POR
 
   function inExclusiveOperation(run) {
     if (pendingOperation) throw fail(409, '已有账号操作正在进行，请稍后重试');
-    pendingOperation = Promise.resolve().then(run).finally(() => { pendingOperation = null; });
+    // 后台同步不应让用户的点击报错：等它结束再执行。
+    const background = pendingTick;
+    pendingOperation = Promise.resolve(background).then(run).finally(() => { pendingOperation = null; });
     return pendingOperation;
+  }
+
+  function runTick() {
+    // 等待浏览器授权可长达两分钟，期间仍要确认客户端当前登录的是谁
+    if (pendingTick || (pendingOperation && !oauth.inProgress)) return;
+    pendingTick = (oauth.inProgress ? observeClient() : tick()).catch(error => {
+      console.error(`[hud] 后台账号或额度同步失败：${error.message}`);
+    }).finally(() => { pendingTick = null; });
   }
 
   async function refreshAccounts(accounts) {
@@ -264,43 +285,68 @@ function createHudService({ readOnly = false, manager, client = host, port = POR
     return patch;
   }
 
-  async function tick() {
+  async function observeClient() {
     const current = await mgr.detectCurrentActiveAccount();
+    if (!current.switchInProgress) unconfirmedTicks = current.sources?.hostEmail ? 0 : unconfirmedTicks + 1;
+    return current;
+  }
+
+  async function tick() {
+    const current = await observeClient();
     if (current.switchInProgress) return;
     const overview = mgr.getOverviewState();
     const enabled = overview.autoSwitch.enabled;
     const activeEmail = normalizeEmail(current.sources?.hostEmail);
     const now = Date.now();
     const due = overview.accounts.filter(account => {
-      const interval = enabled && account.email === activeEmail ? ACTIVE_REFRESH_MS : ACCOUNT_REFRESH_MS;
-      const canRefresh = account.email === activeEmail || account.hasRefreshToken && !account.authInvalid;
+      if (account.email !== activeEmail && !account.hasRefreshToken) return false;
       const lastVerifiedAt = account.quotaSnapshot?.accountScopeKey === account.accountScopeKey
         ? account.lastQuotaUpdatedAtMs : 0;
-      return canRefresh && now - Math.max(lastRefreshAttempt.get(account.email) || 0, lastVerifiedAt || 0) >= interval;
+      const windowReset = Object.values(poolWindows(account.quotaSnapshot, MAIN_POOL) || {})
+        .some(item => item.resetAtMs && item.resetAtMs <= now);
+      const isActive = account.email === activeEmail;
+      // 当前账号读本地服务，与已存登录是否失效无关
+      const interval = account.authInvalid && !isActive ? AUTH_RETRY_MS
+        : windowReset ? RESET_RETRY_MS
+        : isActive ? ACTIVE_REFRESH_MS : ACCOUNT_REFRESH_MS;
+      return now - Math.max(lastRefreshAttempt.get(account.email) || 0, lastVerifiedAt || 0) >= interval;
     });
     await refreshAccounts(due);
     if (!enabled) return;
 
-    const { autoSwitch: rule, accounts } = mgr.getOverviewState();
+    const rule = mgr.getOverviewState().autoSwitch;
     if (rule.poolKey !== MAIN_POOL) return;
-    const active = accounts.find(account => account.email === activeEmail);
-    const snapshot = active?.quotaSnapshot;
-    const window = poolWindows(snapshot, rule.poolKey)?.[rule.windowKey];
-    const age = Date.now() - active?.lastQuotaUpdatedAtMs;
-    const fresh = Boolean(active && !active.lastQuotaError && snapshot?.syncState === 'fresh' &&
-      snapshot.accountScopeKey === active.accountScopeKey &&
-      age >= 0 && age <= MAX_ACTIVE_AGE_MS && window && (!window.resetAtMs || window.resetAtMs > Date.now()));
-    const thresholdMet = fresh && (rule.metricMode === 'used_pct'
-      ? window.usedPercent >= rule.thresholdPct
-      : window.remainingPercent <= rule.thresholdPct);
+    const readTrigger = () => {
+      const active = mgr.getOverviewState().accounts.find(account => account.email === activeEmail);
+      const snapshot = active?.quotaSnapshot;
+      const window = poolWindows(snapshot, rule.poolKey)?.[rule.windowKey];
+      const age = Date.now() - active?.lastQuotaUpdatedAtMs;
+      const fresh = Boolean(active && !active.lastQuotaError &&
+        snapshot?.accountScopeKey === active.accountScopeKey &&
+        age >= 0 && age <= MAX_ACTIVE_AGE_MS && window && (!window.resetAtMs || window.resetAtMs > Date.now()));
+      const thresholdMet = fresh && (rule.metricMode === 'used_pct'
+        ? window.usedPercent + FLOAT_EPS >= rule.thresholdPct
+        : window.remainingPercent - FLOAT_EPS <= rule.thresholdPct);
+      return { snapshot, fresh, thresholdMet };
+    };
+    const { snapshot, fresh, thresholdMet } = readTrigger();
     await mgr.evaluateAutoSwitch({
       activeEmail,
       activeSnapshot: snapshot,
       syncState: fresh ? 'fresh' : 'untrusted',
       allowLiveCandidateRefresh: true,
+      isCandidateUsable: isUsable,
+      // 查询失败的候选账号按正常间隔重试，不在每轮评估里反复请求
+      claimCandidateRefresh: email => {
+        if (Date.now() - (lastRefreshAttempt.get(email) || 0) < ACTIVE_REFRESH_MS) return false;
+        lastRefreshAttempt.set(email, Date.now());
+        return true;
+      },
       isGenerating: Boolean(rule.waitUntilIdle && thresholdMet && (await client.checkHostBusy()).isGenerating),
       ...restartOptions,
       preCommitCheck: async ({ preActiveEmail, targetEmail }) => {
+        // 用户刚点了保存规则、切换等操作：以用户的为准，本轮自动切换作废
+        if (pendingOperation) return { ok: false, deferred: true, reason: 'user_action_pending' };
         const observed = await client.getHostUserStatus();
         if (normalizeEmail(observed?.email) !== preActiveEmail) {
           return { ok: false, deferred: true, reason: 'active_account_changed' };
@@ -309,31 +355,40 @@ function createHudService({ readOnly = false, manager, client = host, port = POR
           return { ok: false, deferred: true, reason: 'generation_in_progress' };
         }
         const latest = mgr.getOverviewState().accounts.find(account => account.email === targetEmail);
-        const targetWindow = poolWindows(latest?.quotaSnapshot, MAIN_POOL)?.[rule.windowKey];
+        // 核对候选账号期间，当前窗口可能已经重置，不再需要切换
+        if (!readTrigger().thresholdMet) return { ok: false, deferred: true, reason: 'trigger_cleared' };
         if (!latest || latest.lastQuotaError || latest.quotaSnapshot?.accountScopeKey !== latest.accountScopeKey ||
-            !targetWindow || (targetWindow.resetAtMs && targetWindow.resetAtMs <= Date.now())) {
+            !isUsable(latest.quotaSnapshot) || Date.now() - latest.lastQuotaUpdatedAtMs > ACCOUNT_REFRESH_MS) {
           return { ok: false, deferred: true, reason: 'candidate_quota_reset' };
         }
+        // 上面的核对期间用户也可能刚改了规则
+        if (pendingOperation) return { ok: false, deferred: true, reason: 'user_action_pending' };
         return { ok: true };
       }
     });
   }
 
   async function runAction(action, body, account) {
+    if (action === 'refresh_quota') await observeClient();
     const overview = mgr.getOverviewState();
+    if (action === 'import_current' && overview.autoSwitchStatus.lastResult?.restartPending) {
+      throw fail(409, '正在验证上一轮账号切换');
+    }
     if (action === 'refresh_quota') {
       if (account && !account.isActive && !account.hasRefreshToken) throw fail(409, '需要重新授权此账号');
       const targets = account ? [account] : overview.accounts.filter(item => item.isActive || item.hasRefreshToken);
       const { passed, failed } = await refreshAccounts(targets);
-      return { ok: failed === 0 || passed > 0, message: targets.length ? `已刷新 ${passed} 个账号，失败 ${failed} 个` : '暂无可刷新账号' };
+      return { ok: failed === 0 || passed > 0, message: !targets.length ? '暂无可刷新账号'
+        : failed ? `${passed} 个账号已更新，${failed} 个失败` : `${passed} 个账号已更新` };
     }
     if (action === 'switch' || action === 'remove') {
-      const detected = await mgr.detectCurrentActiveAccount();
+      const detected = await observeClient();
       const currentOverview = mgr.getOverviewState();
       if (detected.switchInProgress || currentOverview.autoSwitchStatus.lastResult?.restartPending) {
         throw fail(409, '正在验证上一轮账号切换');
       }
-      if (currentOverview.activeAccountEmail === account.email ||
+      // 客户端没有运行时只知道上次用的是谁，允许重新切回它
+      if ((currentOverview.activeAccountEmail === account.email && (action === 'remove' || isClientConfirmed())) ||
           (action === 'remove' && overview.activeAccountEmail === account.email)) {
         throw fail(409, action === 'remove' ? '当前账号不能移除' : '已经在使用此账号');
       }
@@ -343,12 +398,17 @@ function createHudService({ readOnly = false, manager, client = host, port = POR
       action,
       email: account?.email,
       config: action === 'update_auto_switch' ? rulePatch(body, overview) : undefined
-    }, restartOptions);
+    }, {
+      ...restartOptions,
+      // 校验目标账号期间用户可能开始了新的生成，写入和重启前各再确认一次
+      preCommitCheck: async () => (await client.checkHostBusy()).isGenerating
+        ? { ok: false, deferred: true, reason: 'generation_in_progress' } : { ok: true }
+    });
     if (action === 'switch' && !result.ok) {
       const message = result.deferred ? 'Antigravity 正在生成，请稍后切换'
         : result.rolledBack ? '切换失败，已恢复原账号凭据'
         : result.authInvalid ? '目标账号需要重新授权'
-        : '无法切换账号，请检查 Antigravity 和目标账号的状态';
+        : result.error || '无法切换账号，请检查 Antigravity 和目标账号的状态';
       return { ok: false, message };
     }
     return { ok: result.ok, message: result.message || result.error, restartPending: result.restartPending };
@@ -412,13 +472,16 @@ function createHudService({ readOnly = false, manager, client = host, port = POR
 
   if (!readOnly) {
     server.once('listening', () => {
-      timer = setInterval(() => {
-        if (!pendingOperation) inExclusiveOperation(tick).catch(() => {
-          console.error('[hud] 后台账号或额度同步失败');
-        });
-      }, TICK_MS);
+      startTimer = setTimeout(runTick, 1000);
+      timer = setInterval(runTick, TICK_MS);
     });
-    server.once('close', () => clearInterval(timer));
+    // 退出前等切号写完凭据，避免停在只写了一半的状态
+    server.drain = async () => {
+      clearTimeout(startTimer);
+      clearInterval(timer);
+      while (!oauth.inProgress && (pendingOperation || pendingTick)) await (pendingOperation || pendingTick).catch(() => {});
+    };
+    server.once('close', () => { clearTimeout(startTimer); clearInterval(timer); });
   }
   return server;
 }
@@ -429,6 +492,13 @@ if (require.main === module) {
     console.error(`[hud] 无法监听 ${HOST}:${PORT} (${error.code || 'error'})`);
     process.exitCode = 1;
   });
+  for (const signal of ['SIGTERM', 'SIGINT']) {
+    process.once(signal, async () => {
+      server.close();
+      await server.drain?.();
+      process.exit(0);
+    });
+  }
   server.listen(PORT, HOST, () => console.log(`[hud] http://${HOST}:${PORT}`));
 }
 

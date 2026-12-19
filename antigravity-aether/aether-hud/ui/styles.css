@@ -239,8 +239,7 @@ svg { display: block; }
 }
 
 .windows-divider { background: var(--line); margin: 6px 0; }
-.windows.single { grid-template-columns: 1fr; }
-.windows.single > :not(:first-child) { display: none; }
+.windows.stale .window-ring, .account.stale .ring { opacity: 0.4; }
 
 .window {
   display: flex;
@@ -407,7 +406,6 @@ svg { display: block; }
 .account-meta .err { color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .metric { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.account.single > .metric { grid-column: span 2; }
 .metric-text { min-width: 0; line-height: 1.3; }
 .metric-name { font-size: 10.5px; color: var(--ink-3); font-weight: 550; }
 .metric-reset { font-size: 11.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -570,17 +568,11 @@ svg { display: block; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes rise { from { opacity: 0; transform: translate(-50%, 6px); } }
 
-.account-extra {
-  grid-column: 2 / -1;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 14px;
-  padding-bottom: 3px;
-}
 .inline-num#rule-cooldown { width: 52px; }
 @media (max-width: 560px) {
   .topbar { flex-wrap: wrap; }
   .windows { flex-wrap: wrap; }
   .windows-divider { display: none; }
-  .account-extra { grid-column: 1 / -1; }
 }
+
+.banner #oauth-banner-close { margin-left: auto; }

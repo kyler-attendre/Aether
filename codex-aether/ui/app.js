@@ -4,6 +4,8 @@
   const $ = (id) => document.getElementById(id);
 
   let currentState = null;
+  let offline = false;
+  let shownResets = 0;
   let toastTimer = null;
   let oauthPollTimer = null;
   let selectedCandidateIds = new Set();
@@ -141,7 +143,15 @@
 
   /* ------------------------------ 渲染 ------------------------------ */
 
-  function renderWindow(id, win) {
+  // 重置时间已过而新读数未到时，旧百分比已经失效，不再画出来。
+  const hasReset = (win) => Boolean(win?.resetAtMs && win.resetAtMs <= Date.now());
+  const currentPct = (win) => (hasReset(win) ? null : win?.remainingPercent);
+
+  // 读数过期的窗口数量；变化时整页重画，圆环不会停在已失效的百分比上
+  const countReset = (state) => (state.accounts || [])
+    .flatMap((acc) => [acc.quota?.primary, acc.quota?.secondary]).filter(hasReset).length;
+
+  function renderWindow(id, win, stale) {
     const root = $(id);
     const q = (sel) => root.querySelector(sel);
     const ringEl = q("[data-ring]");
@@ -160,26 +170,26 @@
     }
 
     const rem = win.remainingPercent;
-    ringEl.innerHTML = ring(rem, 84, 7, 22);
-    statusEl.textContent = statusOf(rem);
+    ringEl.innerHTML = ring(currentPct(win), 84, 7, 22);
+    statusEl.textContent = hasReset(win) ? "" : stale ? "上次读数" : statusOf(rem);
     statusEl.style.setProperty("--q", quotaColor(rem));
-    if (win.resetAtMs && win.resetAtMs <= Date.now()) {
-      resetEl.innerHTML = `已重置<small>等待下次刷新</small>`;
+    if (hasReset(win)) {
+      resetEl.innerHTML = `已重置<small>等待获取新额度</small>`;
       detailEl.textContent = `上次读数：已用 ${Math.round(win.usedPercent)}%`;
       paceEl.textContent = "";
       paceEl.className = "window-pace";
       return;
     }
-    resetEl.innerHTML = `${escapeHtml(formatDuration(secsUntil(win.resetAtMs)))}<small>后重置</small>`;
-    detailEl.textContent = `已用 ${Math.round(win.usedPercent)}% · ${formatClock(win.resetAtMs, false)}`;
-    const pc = pace(win);
+    resetEl.innerHTML = win.resetAtMs ? `${escapeHtml(formatDuration(secsUntil(win.resetAtMs)))}<small>后重置</small>` : "重置时间未知";
+    detailEl.textContent = `已用 ${Math.round(win.usedPercent)}%${win.resetAtMs ? ` · ${formatClock(win.resetAtMs, false)}` : ""}`;
+    const pc = stale ? null : pace(win);
     paceEl.textContent = pc ? pc.text : "";
     paceEl.className = `window-pace${pc && pc.warn ? " warn" : ""}`;
   }
 
   function renderHeader(state) {
     const active = state.active;
-    $("active-account").textContent = active ? active.email : "未检测到登录账号";
+    $("active-account").textContent = active ? active.label || active.email : "未检测到登录账号";
     const plan = $("active-plan");
     if (active) {
       plan.textContent = (active.planType || "plus").toUpperCase();
@@ -188,26 +198,24 @@
       plan.classList.add("hidden");
     }
 
-    const p = active?.quota?.primary?.remainingPercent;
-    const s = active?.quota?.secondary?.remainingPercent;
+    const p = currentPct(active?.quota?.primary);
+    const s = currentPct(active?.quota?.secondary);
     const vals = [p, s].filter((v) => typeof v === "number");
     const mark = document.querySelector(".brand-mark");
     if (vals.length) mark.style.setProperty("--brand-dot", quotaColor(Math.min(...vals)));
     else mark.style.removeProperty("--brand-dot");
 
-    if (state.lastPollAt) {
-      const d = new Date(state.lastPollAt);
-      $("sync-time").textContent = `${pad(d.getHours())}:${pad(d.getMinutes())} 更新`;
-    }
+    const fetchedAt = active?.quota?.fetchedAt;
+    $("sync-time").textContent = fetchedAt ? `${formatClock(fetchedAt, true)} 更新${active.stale ? "，未能更新" : ""}` : "尚未同步";
   }
 
   function metricCell(name, win) {
     return `
       <div class="metric">
-        ${ring(win ? win.remainingPercent : null, 36, 3.5, 11)}
+        ${ring(currentPct(win), 36, 3.5, 11)}
         <div class="metric-text">
           <div class="metric-name">${name}</div>
-          <div class="metric-reset">${escapeHtml(win ? (win.resetAtMs && win.resetAtMs <= Date.now() ? "已重置" : formatClock(win.resetAtMs, true)) : "—")}</div>
+          <div class="metric-reset">${escapeHtml(win ? (hasReset(win) ? "待刷新" : formatClock(win.resetAtMs, true)) : "—")}</div>
         </div>
       </div>`;
   }
@@ -232,13 +240,13 @@
           ? `<span class="err" title="${escapeHtml(acc.lastQuotaError)}">${escapeHtml(acc.lastQuotaError)}</span>`
           : acc.isActive
             ? `<span class="in-use">使用中</span>`
-            : "";
+            : acc.stale || offline ? `<span class="err">未更新</span>` : "";
         return `
-          <div class="account${acc.isActive ? " active" : ""}" data-id="${id}">
+          <div class="account${acc.isActive ? " active" : ""}${acc.stale || offline ? " stale" : ""}" data-id="${id}">
             <div class="account-id">
               <div class="avatar">${initial}</div>
               <div class="account-text">
-                <div class="account-email" title="${escapeHtml(acc.email)}">${escapeHtml(acc.email)}</div>
+                <div class="account-email" title="${escapeHtml(acc.label || acc.email)}">${escapeHtml(acc.label || acc.email)}</div>
                 <div class="account-meta"><span class="plan-tag">${plan}</span>${meta}</div>
               </div>
             </div>
@@ -305,15 +313,19 @@
     const enabled = $("rule-enabled").checked;
     const dirty = rulesDirty();
     document.querySelector(".rules").classList.toggle("off", !enabled);
-    $("btn-save-rules").disabled = !dirty;
     $("btn-save-rules").className = dirty ? "btn primary" : "btn ghost";
 
     let status;
-    if (dirty) status = "有未保存的修改";
+    const valid = ["rule-threshold", "rule-cooldown"].every((id) => $(id).value !== "" && $(id).checkValidity());
+    $("btn-save-rules").disabled = !dirty || !valid;
+    if (!valid) status = "请填写有效的数值";
+    else if (dirty) status = "有未保存的修改";
     else if (!enabled) status = "未开启";
+    else if (state.autoSwitchError) status = "上次自动切换未完成";
     else if (rule.lastSwitchAt) status = `监控中 · 上次切换 ${formatClock(rule.lastSwitchAt, true)}`;
     else status = "监控中";
     $("rule-status").textContent = status;
+    $("rule-status").title = state.autoSwitchError || "";
 
     const chips = $("candidate-chips");
     const accounts = state.accounts || [];
@@ -324,27 +336,43 @@
     chips.innerHTML = accounts
       .map((acc) => {
         const sel = selectedCandidateIds.size === 0 || selectedCandidateIds.has(acc.id);
-        return `<button type="button" class="chip${sel ? " selected" : ""}" data-cand="${escapeHtml(acc.id)}" title="${escapeHtml(acc.email)}">${escapeHtml(acc.email)}</button>`;
+        return `<button type="button" class="chip${sel ? " selected" : ""}" data-cand="${escapeHtml(acc.id)}" title="${escapeHtml(acc.label || acc.email)}">${escapeHtml(acc.label || acc.email)}</button>`;
       })
       .join("");
   }
 
+  function renderActiveQuota(state) {
+    const stale = Boolean(state.active?.stale || offline);
+    document.querySelector(".windows").classList.toggle("stale", stale);
+    renderWindow("win-primary", state.active?.quota?.primary || null, stale);
+    renderWindow("win-secondary", state.active?.quota?.secondary || null, stale);
+  }
+
+  // 授权在浏览器里完成时面板多半已隐藏，结果保留到用户确认
+  let acknowledgedOAuth = null;
+  function renderOAuth(inProgress, message) {
+    if (inProgress) acknowledgedOAuth = null;
+    $("oauth-banner").classList.toggle("hidden", !inProgress && (!message || message === acknowledgedOAuth));
+    $("oauth-banner").querySelector(".spinner").classList.toggle("hidden", !inProgress);
+    $("oauth-banner-close").classList.toggle("hidden", inProgress);
+    $("oauth-banner-text").textContent = message || "";
+  }
+  $("oauth-banner-close").addEventListener("click", () => {
+    acknowledgedOAuth = $("oauth-banner-text").textContent;
+    $("oauth-banner").classList.add("hidden");
+    notifyHostHeight();
+  });
+
   function render(state, hydrate = false) {
     currentState = state;
     renderHeader(state);
-    renderWindow("win-primary", state.active?.quota?.primary || null);
-    renderWindow("win-secondary", state.active?.quota?.secondary || null);
+    renderActiveQuota(state);
+    shownResets = countReset(state);
     renderAccounts(state);
     renderRules(state, hydrate);
 
-    const banner = $("oauth-banner");
-    if (state.oauthLoginInProgress) {
-      banner.classList.remove("hidden");
-      $("oauth-banner-text").textContent = state.oauthLoginStatus || "请在浏览器完成 OpenAI 登录…";
-      startOAuthPolling();
-    } else {
-      banner.classList.add("hidden");
-    }
+    renderOAuth(state.oauthLoginInProgress, state.oauthLoginStatus);
+    if (state.oauthLoginInProgress) startOAuthPolling();
     notifyHostHeight();
   }
 
@@ -353,21 +381,32 @@
   async function api(path, method = "GET", body = null) {
     // 写操作必须带 X-Codex-Aether，守护进程据此拒绝其他网站伪造的跨站请求
     const opts = { method, headers: method === "GET" ? {} : { "X-Codex-Aether": "1" } };
+    if (method === "GET") opts.signal = AbortSignal.timeout(10000);
     if (body !== null) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
     }
     const res = await fetch(path, opts);
     const data = await res.json().catch(() => ({}));
+    offline = false;
     if (!res.ok) throw new Error(data.error || data.message || `HTTP ${res.status}`);
     return data;
   }
 
   async function loadState(hydrate = false) {
+    const before = currentState;
     try {
-      render(await api("/api/state"), hydrate || !rulesDirtySafe());
-    } catch (err) {
-      showToast(`读取状态失败：${err.message}`, true);
+      const next = await api("/api/state");
+      // 等待期间若已有更新的结果（例如刚点了刷新），不用旧响应覆盖它
+      if (currentState === before) render(next, hydrate || !rulesDirtySafe());
+    } catch {
+      if (currentState) {
+        offline = true;
+        $("sync-time").textContent = "本地服务未响应";
+        renderActiveQuota(currentState);
+        renderAccounts(currentState);
+      }
+      else $("active-account").textContent = "本地服务未响应";
     }
   }
   // 规则未改动时随轮询同步服务端配置；有未保存修改时不覆盖用户输入。
@@ -384,7 +423,6 @@
         if (!data.oauthLoginInProgress) {
           clearInterval(oauthPollTimer);
           oauthPollTimer = null;
-          if (data.oauthLoginStatus) showToast(data.oauthLoginStatus);
         }
       } catch {}
     }, 1800);
@@ -399,7 +437,7 @@
     try {
       const res = await api("/api/refresh", "POST", {});
       render(res.state, false);
-      showToast("已刷新全部账号额度");
+      showToast(res.message, !res.ok);
     } catch (err) {
       showToast(err.message, true);
     } finally {
@@ -444,7 +482,7 @@
       try {
         const res = await api("/api/refresh", "POST", { accountId: id });
         render(res.state, false);
-        showToast("已刷新该账号额度");
+        showToast(res.message, !res.ok);
       } catch (err) {
         showToast(err.message, true);
       } finally {
@@ -461,6 +499,7 @@
       } catch (err) {
         showToast(err.message, true);
         btn.disabled = false;
+        loadState(false); // 验证失败时目标账号的读数已作废
       }
     } else if (action === "delete") {
       // 两步确认：第一次点变成「移除？」，3 秒内再点才真正移出列表
@@ -477,9 +516,11 @@
       pendingDeleteId = null;
       clearTimeout(pendingDeleteTimer);
       try {
+        const dirty = rulesDirty();
         const res = await api("/api/accounts/delete", "POST", { accountId: id });
-        selectedCandidateIds.delete(id);
-        render(res.state, !rulesDirty());
+        if (dirty && selectedCandidateIds.size > 1) selectedCandidateIds.delete(id);
+        // 删掉的是唯一候选时，服务端已关闭规则；本地草稿也不能变成“全选”
+        render(res.state, !dirty || selectedCandidateIds.has(id));
         showToast("已移出账号列表");
       } catch (err) {
         showToast(err.message, true);
@@ -527,5 +568,9 @@
   window.__codexAetherReload = () => loadState(false);
 
   loadState(true);
-  setInterval(() => loadState(false), 30000);
+  setInterval(() => loadState(false), 15000);
+  setInterval(() => {
+    if (!currentState) return;
+    if (countReset(currentState) !== shownResets) render(currentState);
+  }, 1000);
 })();

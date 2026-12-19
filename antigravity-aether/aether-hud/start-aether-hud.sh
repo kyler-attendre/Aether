@@ -54,4 +54,7 @@ fi
 
 "$HUD_BIN" &
 HUD_PID=$!
-wait "$HUD_PID"
+# 任一进程退出就整体退出，由 launchd 重新拉起；否则服务崩溃后 HUD 会一直连不上
+while kill -0 "$HUD_PID" 2>/dev/null && kill -0 "$SERVER_PID" 2>/dev/null; do
+  sleep 2
+done
